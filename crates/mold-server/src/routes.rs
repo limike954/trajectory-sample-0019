@@ -1,0 +1,6255 @@
+use axum::{
+    body::Body,
+    extract::{DefaultBodyLimit, Extension, Path, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    routing::{delete, get, patch, post, put},
+    Json, Router,
+};
+use base64::Engine as _;
+use mold_core::{
+    types::GpuSelection, ActiveGenerationStatus, DeviceAdminState, DeviceMutationRequest,
+    DeviceState, DiskUsage, GenerateRequest, GpuWorkerState, ModelInfoExtended, ResourceSnapshot,
+    ServerStatus, SseErrorEvent, SseProgressEvent,
+};
+use serde::{Deserialize, Serialize};
+use std::convert::Infallible;
+use tokio_stream::StreamExt as _;
+use utoipa::OpenApi;
+
+use crate::model_manager;
+use crate::state::{AppState, GenerationJob, SseCompletionPayload, SseMessage, SubmitError};
+
+fn submit_error_to_api(e: SubmitError) -> ApiError {
+    match e {
+        SubmitError::Full { pending, capacity } => {
+            ApiError::queue_full(format!("generation queue is full ({pending}/{capacity})"))
+        }
+        SubmitError::Cancelled => {
+            ApiError::inference("generation cancelled before queue admission")
+        }
+        SubmitError::Shutdown => ApiError::internal("generation queue shut down"),
+    }
+}
+
+// ── ApiError — structured JSON error response ────────────────────────────────
+
+#[derive(Debug, Serialize)]
+pub struct ApiError {
+    pub error: String,
+    pub code: String,
+    #[serde(skip)]
+    status: StatusCode,
+}
+
+impl ApiError {
+    pub fn validation(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "VALIDATION_ERROR".to_string(),
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+        }
+    }
+
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "MODEL_NOT_FOUND".to_string(),
+            status: StatusCode::NOT_FOUND,
+        }
+    }
+
+    pub fn unknown_model(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "UNKNOWN_MODEL".to_string(),
+            status: StatusCode::BAD_REQUEST,
+        }
+    }
+
+    pub fn inference(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "INFERENCE_ERROR".to_string(),
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "INTERNAL_ERROR".to_string(),
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    pub fn internal_with_status(msg: impl Into<String>, status: StatusCode) -> Self {
+        Self {
+            error: msg.into(),
+            code: "INTERNAL_ERROR".to_string(),
+            status,
+        }
+    }
+
+    pub fn with_code(msg: impl Into<String>, code: impl Into<String>, status: StatusCode) -> Self {
+        Self {
+            error: msg.into(),
+            code: code.into(),
+            status,
+        }
+    }
+
+    pub fn queue_job_not_found(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "QUEUE_JOB_NOT_FOUND".to_string(),
+            status: StatusCode::NOT_FOUND,
+        }
+    }
+
+    pub fn queue_job_running(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "QUEUE_JOB_RUNNING".to_string(),
+            status: StatusCode::CONFLICT,
+        }
+    }
+
+    /// Job cancelled while queued. 499 is the de-facto "client closed
+    /// request" status (nginx); we reuse it for "request cancelled before
+    /// the server did any work" so clients can distinguish cancellation
+    /// from real inference failures.
+    pub fn cancelled(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "CANCELLED".to_string(),
+            status: StatusCode::from_u16(499).expect("499 is a valid status code"),
+        }
+    }
+
+    pub fn insufficient_memory(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "INSUFFICIENT_MEMORY".to_string(),
+            status: StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "FORBIDDEN".to_string(),
+            status: StatusCode::FORBIDDEN,
+        }
+    }
+
+    pub fn queue_full(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "QUEUE_FULL".to_string(),
+            status: StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    pub fn generation_unavailable(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "GENERATION_UNAVAILABLE".to_string(),
+            status: StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    pub fn no_schedulable_device(msg: impl Into<String>) -> Self {
+        Self {
+            error: msg.into(),
+            code: "NO_SCHEDULABLE_DEVICE".to_string(),
+            status: StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        let status = self.status;
+        // On queue-full (503), hint clients to retry with a short delay.
+        if self.code == "QUEUE_FULL" {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return (status, headers, Json(self)).into_response();
+        }
+        (status, Json(self)).into_response()
+    }
+}
+
+// Re-export for tests — the canonical implementation lives in queue.rs.
+#[cfg(test)]
+use crate::queue::clean_error_message;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        generate,
+        generate_stream,
+        generate_placement_preview,
+        expand_prompt,
+        list_models,
+        crate::catalog_api::list_loras,
+        load_model,
+        pull_model_endpoint,
+        unload_model,
+        delete_model,
+        create_gallery_media_token,
+        import_gallery_file,
+        server_status,
+        list_devices,
+        patch_device,
+        list_queue,
+        patch_queue_job,
+        cancel_queue_job,
+        pause_queue,
+        resume_queue,
+        cancel_all_queue,
+        list_history,
+        delete_history,
+        crate::routes_config::list_config,
+        crate::routes_config::get_config_key,
+        crate::routes_config::put_config_key,
+        crate::routes_config::delete_config_key,
+        crate::routes_config::list_config_profiles,
+        crate::routes_config::put_config_profile,
+        health,
+        discovery_peers,
+        capabilities_chain_limits,
+        stream_events,
+        crate::routes_chain::generate_chain,
+        crate::routes_chain::generate_chain_stream,
+        crate::routes_chain_jobs::create_chain_job,
+        crate::routes_chain_jobs::preview_chain_job_placement,
+        crate::routes_chain_jobs::list_chain_jobs,
+        crate::routes_chain_jobs::get_chain_job,
+        crate::routes_chain_jobs::chain_job_events,
+        crate::routes_chain_jobs::resume_chain_job,
+        crate::routes_chain_jobs::retake_chain_job,
+        crate::routes_chain_jobs::amend_chain_job,
+        crate::routes_chain_jobs::cancel_chain_job,
+        crate::routes_chain_jobs::delete_chain_job,
+        crate::routes_chain_jobs::gc_chain_jobs,
+        crate::routes_chain_jobs::chain_job_stage_preview,
+        crate::routes_chain_jobs::chain_job_stage_media,
+        crate::routes_chain_jobs::create_chain_job_stage_media_token,
+    ),
+    components(schemas(
+        mold_core::GenerateRequest,
+        mold_core::GenerateResponse,
+        mold_core::GenerationPlacementPreviewRequest,
+        mold_core::GenerationPlacementPreview,
+        mold_core::GenerationPlacementCandidate,
+        mold_core::ChainStagePlacementCandidate,
+        crate::routes_chain_jobs::ChainPlacementPreviewRequest,
+        mold_core::ExpandRequest,
+        mold_core::ExpandResponse,
+        mold_core::ImageData,
+        mold_core::OutputFormat,
+        mold_core::ModelInfo,
+        mold_core::LoraInfo,
+        mold_core::ServerStatus,
+        mold_core::ActiveGenerationStatus,
+        mold_core::GpuInfo,
+        mold_core::DeviceState,
+        mold_core::DeviceInfo,
+        mold_core::DeviceKind,
+        mold_core::DeviceAdminState,
+        mold_core::DeviceHealth,
+        mold_core::DeviceActivity,
+        mold_core::DeviceMemoryInfo,
+        mold_core::DeviceTelemetry,
+        mold_core::DiskUsage,
+        mold_core::DiscoveryPeer,
+        mold_core::SseProgressEvent,
+        mold_core::SseCompleteEvent,
+        mold_core::SseErrorEvent,
+        mold_core::ChainRequest,
+        mold_core::ChainResponse,
+        mold_core::ChainStage,
+        mold_core::ChainProgressEvent,
+        mold_core::SseChainCompleteEvent,
+        mold_core::chain_job::ChainJobSummary,
+        mold_core::chain_job::ChainJobStageDetail,
+        mold_core::chain_job::ChainJobDetail,
+        mold_core::chain_job::ChainJobListing,
+        mold_core::chain_job::CreateChainJobResponse,
+        mold_core::chain_job::RetakeRequest,
+        mold_core::chain_job::AmendRequest,
+        mold_core::chain_job::AmendResponse,
+        mold_core::chain_job::AmendRecord,
+        mold_core::chain_job::ChainJobEvent,
+        mold_core::chain_job::FinalizeRecord,
+        mold_core::chain_job::RetakeAmendment,
+        mold_core::chain_job::ChainJobState,
+        mold_core::chain_job::StageState,
+        mold_core::chain_job::RetakeMode,
+        mold_core::chain_job::GcOutcome,
+        mold_core::chain::ChainStageMetadata,
+        mold_core::chain::ChainOutputMetadata,
+        ModelInfoExtended,
+        LoadModelBody,
+        UnloadRequest,
+        mold_core::ModelRemovalResponse,
+        mold_core::KeptComponent,
+        QueuePatchRequest,
+        QueuePauseResponse,
+        QueueCancelAllResponse,
+        mold_core::HistoryEntry,
+        mold_core::HistoryListing,
+        mold_core::ConfigEntry,
+        mold_core::ConfigListing,
+        mold_core::ConfigProfiles,
+        crate::routes_config::ConfigSetRequest,
+        crate::routes_config::ProfileSetRequest,
+        crate::job_registry::JobEntry,
+        crate::job_registry::QueueListing,
+        crate::chain_limits::ChainLimits,
+        GalleryMediaTokenRequest,
+        GalleryMediaTokenResponse,
+    )),
+    tags(
+        (name = "generation", description = "Image generation"),
+        (name = "models", description = "Model management"),
+        (name = "server", description = "Server status and health"),
+        (name = "chain-jobs", description = "Durable chained video jobs"),
+    ),
+    info(
+        title = "mold",
+        description = "Local AI image generation server — FLUX, SD3.5, SD1.5, SDXL, Z-Image, Flux.2, Qwen-Image",
+        version = env!("CARGO_PKG_VERSION"),
+    )
+)]
+pub struct ApiDoc;
+
+pub fn create_router(state: AppState) -> Router {
+    // Stateful routes (need AppState) are added first, then .with_state() converts
+    // Router<AppState> → Router<()>. Stateless routes (OpenAPI, docs) are merged after.
+    Router::new()
+        .route("/api/generate", post(generate))
+        .route("/api/generate/estimate", post(generate_estimate))
+        .route(
+            "/api/generate/placement-preview",
+            post(generate_placement_preview),
+        )
+        .route("/api/generate/stream", post(generate_stream))
+        .route(
+            "/api/generate/chain",
+            post(crate::routes_chain::generate_chain),
+        )
+        .route(
+            "/api/generate/chain/stream",
+            post(crate::routes_chain::generate_chain_stream),
+        )
+        .route(
+            "/api/chain-jobs",
+            post(crate::routes_chain_jobs::create_chain_job)
+                .get(crate::routes_chain_jobs::list_chain_jobs),
+        )
+        .route(
+            "/api/chain-jobs/placement-preview",
+            post(crate::routes_chain_jobs::preview_chain_job_placement),
+        )
+        .route(
+            "/api/chain-jobs/:id",
+            get(crate::routes_chain_jobs::get_chain_job)
+                .delete(crate::routes_chain_jobs::delete_chain_job),
+        )
+        .route(
+            "/api/chain-jobs/:id/events",
+            get(crate::routes_chain_jobs::chain_job_events),
+        )
+        .route(
+            "/api/chain-jobs/:id/resume",
+            post(crate::routes_chain_jobs::resume_chain_job),
+        )
+        .route(
+            "/api/chain-jobs/:id/retake",
+            post(crate::routes_chain_jobs::retake_chain_job),
+        )
+        .route(
+            "/api/chain-jobs/:id/amend",
+            post(crate::routes_chain_jobs::amend_chain_job),
+        )
+        .route(
+            "/api/chain-jobs/:id/cancel",
+            post(crate::routes_chain_jobs::cancel_chain_job),
+        )
+        .route(
+            "/api/chain-jobs/gc",
+            post(crate::routes_chain_jobs::gc_chain_jobs),
+        )
+        .route(
+            "/api/chain-jobs/:id/stages/:idx/preview",
+            get(crate::routes_chain_jobs::chain_job_stage_preview),
+        )
+        .route(
+            "/api/chain-jobs/:id/stages/:idx/media",
+            get(crate::routes_chain_jobs::chain_job_stage_media),
+        )
+        .route(
+            "/api/chain-jobs/:id/stages/:idx/media-token",
+            post(crate::routes_chain_jobs::create_chain_job_stage_media_token),
+        )
+        .route("/api/expand", post(expand_prompt))
+        .route("/api/models", get(list_models))
+        .route("/api/models/:model", delete(delete_model))
+        .route("/api/models/:model/components", get(model_components))
+        .route("/api/loras", get(crate::catalog_api::list_loras))
+        .route("/api/models/load", post(load_model))
+        .route("/api/models/pull", post(pull_model_endpoint))
+        .route("/api/models/unload", delete(unload_model))
+        .route("/api/gallery", get(list_gallery))
+        .route("/api/gallery/media-token", post(create_gallery_media_token))
+        .route(
+            "/api/gallery/import/:filename",
+            put(import_gallery_file).layer(DefaultBodyLimit::max(
+                usize::try_from(
+                    MAX_GALLERY_IMPORT_FILE_BYTES
+                        + MAX_GALLERY_IMPORT_METADATA_BYTES as u64
+                        + GALLERY_IMPORT_HEADER_BYTES as u64,
+                )
+                .unwrap_or(usize::MAX),
+            )),
+        )
+        .route(
+            "/api/gallery/image/:filename",
+            get(get_gallery_image).delete(delete_gallery_image),
+        )
+        .route(
+            "/api/gallery/thumbnail/:filename",
+            get(get_gallery_thumbnail),
+        )
+        .route("/api/gallery/preview/:filename", get(get_gallery_preview))
+        // ─── Downloads UI (Agent A) ────────────────────────────────────────
+        .route("/api/downloads", get(list_downloads).post(create_download))
+        .route("/api/downloads/:id", delete(delete_download))
+        .route("/api/downloads/stream", get(stream_downloads))
+        // ─── Catalog (live HF + Civitai proxy) ──────────────────────────
+        .route(
+            "/api/catalog/families",
+            get(crate::catalog_api::list_families),
+        )
+        .route(
+            "/api/catalog/search",
+            get(crate::catalog_api::live_search_catalog),
+        )
+        .route(
+            "/api/catalog/installed",
+            get(crate::catalog_api::list_installed_catalog),
+        )
+        .route(
+            "/api/catalog/credentials",
+            get(crate::catalog_credentials::get_catalog_credentials),
+        )
+        .route(
+            "/api/catalog/credentials/:provider",
+            axum::routing::put(crate::catalog_credentials::put_catalog_credential)
+                .delete(crate::catalog_credentials::delete_catalog_credential),
+        )
+        .route(
+            "/api/catalog/*id",
+            get(crate::catalog_api::get_catalog_entry)
+                .post(crate::catalog_api::post_catalog_dispatch),
+        )
+        .route("/api/upscale", post(upscale))
+        .route("/api/upscale/stream", post(upscale_stream))
+        .route("/api/resources", get(get_resources))
+        .route("/api/resources/stream", get(get_resources_stream))
+        .route("/api/events", get(stream_events))
+        .route("/api/status", get(server_status))
+        .route("/api/devices", get(list_devices))
+        .route("/api/devices/:id", patch(patch_device))
+        .route("/api/queue", get(list_queue).delete(cancel_all_queue))
+        .route("/api/queue/pause", post(pause_queue))
+        .route("/api/queue/resume", post(resume_queue))
+        .route(
+            "/api/queue/:id",
+            patch(patch_queue_job).delete(cancel_queue_job),
+        )
+        .route("/api/history", get(list_history).delete(delete_history))
+        .route("/api/capabilities", get(server_capabilities))
+        .route("/api/discovery/peers", get(discovery_peers))
+        .route(
+            "/api/capabilities/chain-limits",
+            get(capabilities_chain_limits),
+        )
+        .route("/api/shutdown", post(shutdown_server))
+        // ─── /api/config — HTTP counterpart of the `mold config` verbs ────
+        .route("/api/config", get(crate::routes_config::list_config))
+        .route(
+            "/api/config/profiles",
+            get(crate::routes_config::list_config_profiles),
+        )
+        .route(
+            "/api/config/profile",
+            axum::routing::put(crate::routes_config::put_config_profile),
+        )
+        .route(
+            "/api/config/:key",
+            get(crate::routes_config::get_config_key)
+                .put(crate::routes_config::put_config_key)
+                .delete(crate::routes_config::delete_config_key),
+        )
+        // Agent C (model-ui-overhaul §3): placement persistence.
+        .route(
+            "/api/config/model/:name/placement",
+            get(get_model_placement)
+                .put(put_model_placement)
+                .delete(delete_model_placement),
+        )
+        .route("/health", get(health))
+        .with_state(state)
+        .route("/api/openapi.json", get(openapi_json))
+        .route("/api/docs", get(scalar_docs))
+}
+
+// ── Model readiness ──────────────────────────────────────────────────────────
+
+fn sse_message_to_event(msg: SseMessage) -> SseEvent {
+    fn serialize_event<T: Serialize>(event_name: &str, payload: &T) -> SseEvent {
+        match serde_json::to_string(payload) {
+            Ok(data) => SseEvent::default().event(event_name).data(data),
+            Err(err) => SseEvent::default().event("error").data(
+                serde_json::json!({
+                    "message": format!("failed to serialize SSE payload: {err}")
+                })
+                .to_string(),
+            ),
+        }
+    }
+
+    match msg {
+        SseMessage::Progress(payload) => serialize_event("progress", &payload),
+        SseMessage::Complete(payload) => serialize_event("complete", &payload),
+        SseMessage::BatchComplete(payload) => serialize_event("batch_complete", &payload),
+        SseMessage::UpscaleComplete(payload) => serialize_event("complete", &payload),
+        SseMessage::Error(payload) => serialize_event("error", &payload),
+    }
+}
+
+#[cfg(test)]
+fn save_image_to_dir(
+    dir: &std::path::Path,
+    img: &mold_core::ImageData,
+    model: &str,
+    batch_size: u32,
+) {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        tracing::warn!("failed to create output dir {}: {e}", dir.display());
+        return;
+    }
+    // Use milliseconds for server-side filenames to avoid overwrites when
+    // concurrent requests finish in the same second.
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let ext = img.format.to_string();
+    let filename =
+        mold_core::default_output_filename(model, timestamp_ms, &ext, batch_size, img.index);
+    let path = dir.join(&filename);
+    match std::fs::write(&path, &img.data) {
+        Ok(()) => tracing::info!("saved image to {}", path.display()),
+        Err(e) => tracing::warn!("failed to save image to {}: {e}", path.display()),
+    }
+}
+
+// ── Shared pre-queue validation ───────────────────────────────────────────────
+
+pub(crate) fn ensure_generation_available(state: &AppState) -> Result<(), ApiError> {
+    if let Some(reason) = state.generation_unavailable() {
+        return Err(ApiError::generation_unavailable(reason));
+    }
+    Ok(())
+}
+
+fn ensure_schedulable_device(state: &AppState) -> Result<(), ApiError> {
+    ensure_generation_available(state)?;
+    if state.device_registry.has_devices() && state.gpu_pool.schedulable_worker_count() == 0 {
+        return Err(ApiError::no_schedulable_device(
+            "no enabled, healthy GPU device is available",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a generate request and resolve server-side defaults.
+///
+/// Performs the identical pre-queue checks used by both `generate` and
+/// `generate_stream`: applies the default metadata setting, validates the
+/// request, checks model availability, and resolves the output directory.
+async fn prepare_generation(
+    state: &AppState,
+    request: &mut mold_core::GenerateRequest,
+) -> Result<(Option<std::path::PathBuf>, Option<String>, Option<usize>), ApiError> {
+    ensure_schedulable_device(state)?;
+    // NOTE: the capacity check is enforced inside `state.queue.submit(...)` so
+    // that a burst of concurrent callers can't all slip past an open check
+    // (classic TOCTOU).  The submit call in `generate`/`generate_stream` will
+    // return `SubmitError::Full`, which is mapped to `ApiError::queue_full()`.
+    apply_default_metadata_setting(state, request).await;
+    normalize_generation_placement(state, request).await;
+
+    let preferred_gpu = validate_multi_gpu_placement(state, request.placement.as_ref())?;
+
+    // Expand prompt if requested (before validation, so the expanded prompt gets validated)
+    maybe_expand_prompt(state, request, preferred_gpu).await?;
+
+    // Catalog (`cv:*` / `hf:*`) IDs aren't in the static manifest, so the
+    // pure-mold-core family lookup returns `None` for them. Run the live
+    // single-id install first so the intent cache has the entry; then
+    // feed its family string through as a hint so audio / keyframes /
+    // pipeline gates work for installed Civitai LTX-2 checkpoints.
+    //
+    // A `Network` error here means Civitai/HF is unreachable — surface it
+    // immediately as 502 rather than letting the user fall through to
+    // a "not installed" 404 they can't act on.
+    if let Err(e) = model_manager::install_catalog_model(state, &request.model).await {
+        return Err(model_manager::install_error_to_api_error(&e));
+    }
+    let family_hint = model_manager::catalog_family_for(state, &request.model).await;
+
+    // Resolve the model family for normalisation. `family_for_model` checks the
+    // static manifest first (covers all built-in models), then falls back to the
+    // catalog DB entry (covers `cv:*` / `hf:*` models installed above).
+    let resolved_family = model_manager::family_for_model(state, &request.model).await;
+    // Fill in a family-aware output format default when the caller omitted the
+    // field. This must happen before validation so the validator sees a concrete
+    // format and can gate on it correctly.
+    request.normalise_output_format(resolved_family.as_deref());
+
+    let mut singleton_validation;
+    let validation_request = if request.batch_size > 1 && state.scheduled_work.v2_authoritative() {
+        singleton_validation = request.clone();
+        singleton_validation.batch_size = 1;
+        &singleton_validation
+    } else {
+        &*request
+    };
+    if let Err(e) = validate_generate_request(validation_request, family_hint.as_deref()) {
+        return Err(ApiError::validation(e));
+    }
+
+    resolve_server_local_media_paths(state, request).await?;
+
+    let _ = model_manager::check_model_available(state, &request.model).await?;
+
+    let (output_dir, dim_warning) = {
+        let config = state.config.read().await;
+        let output_dir = if state.is_output_disabled(&config) {
+            None
+        } else {
+            Some(config.effective_output_dir())
+        };
+        let family = config.resolved_model_config(&request.model).family;
+        let dim_warning = family
+            .as_deref()
+            .and_then(|f| mold_core::dimension_warning(request.width, request.height, f));
+        (output_dir, dim_warning)
+    };
+
+    Ok((output_dir, dim_warning, preferred_gpu))
+}
+
+async fn normalize_generation_placement(
+    state: &AppState,
+    request: &mut mold_core::GenerateRequest,
+) {
+    let effective = state
+        .config
+        .read()
+        .await
+        .effective_placement(&request.model, request.placement.as_ref());
+    request.placement = Some(effective);
+}
+
+/// Record an accepted generation prompt into prompt history (best-effort;
+/// no-op when the metadata DB is disabled). Consecutive identical rows are
+/// collapsed so batch siblings and retries don't spam duplicates. Records
+/// what the user actually typed — callers capture the prompt before
+/// `prepare_generation` runs prompt expansion.
+fn record_prompt_history(state: &AppState, prompt: &str, negative: Option<&str>, model: &str) {
+    let Some(db) = state.metadata_db.as_ref().as_ref() else {
+        return;
+    };
+    let history = mold_db::PromptHistory::new(db);
+    if let Ok(rows) = history.recent(1) {
+        if rows.first().is_some_and(|latest| {
+            latest.prompt == prompt
+                && latest.model == model
+                && latest.negative.as_deref() == negative
+        }) {
+            return;
+        }
+    }
+    if let Err(e) = history.push(&mold_db::HistoryEntry {
+        prompt: prompt.to_string(),
+        negative: negative.map(str::to_string),
+        model: model.to_string(),
+        created_at_ms: 0, // stamped with now() by push()
+    }) {
+        tracing::warn!("failed to record prompt history: {e:#}");
+    }
+}
+
+pub(crate) async fn resolve_server_local_media_paths(
+    state: &AppState,
+    request: &mut mold_core::GenerateRequest,
+) -> Result<(), ApiError> {
+    if request.audio_file_path.is_none() && request.source_video_path.is_none() {
+        return Ok(());
+    }
+
+    let roots = state.config.read().await.resolved_media_roots();
+    if let Some(path) = request.audio_file_path.as_deref() {
+        let resolved = mold_core::resolve_server_media_path(path, &roots)
+            .map_err(|e| ApiError::validation(format!("audio_file_path: {e}")))?;
+        request.audio_file_path = Some(resolved.to_string_lossy().to_string());
+    }
+    if let Some(path) = request.source_video_path.as_deref() {
+        let resolved = mold_core::resolve_server_media_path(path, &roots)
+            .map_err(|e| ApiError::validation(format!("source_video_path: {e}")))?;
+        request.source_video_path = Some(resolved.to_string_lossy().to_string());
+    }
+
+    Ok(())
+}
+
+fn active_gpu_selection(state: &AppState) -> GpuSelection {
+    let selectors: Vec<mold_core::types::GpuSelector> = state
+        .gpu_pool
+        .workers
+        .iter()
+        .map(|worker| {
+            worker.gpu.stable_id.as_ref().map_or_else(
+                || mold_core::types::GpuSelector::Ordinal(worker.gpu.ordinal),
+                |id| mold_core::types::GpuSelector::Identifier(id.clone()),
+            )
+        })
+        .collect();
+    if selectors.is_empty() {
+        GpuSelection::None
+    } else {
+        GpuSelection::Specific(selectors)
+    }
+}
+
+fn validate_multi_gpu_placement(
+    state: &AppState,
+    placement: Option<&mold_core::types::DevicePlacement>,
+) -> Result<Option<usize>, ApiError> {
+    state
+        .gpu_pool
+        .resolve_explicit_placement_gpu(placement)
+        .map_err(ApiError::validation)
+}
+
+async fn clear_global_upscaler_cache(state: &AppState) {
+    if state.gpu_pool.worker_count() > 0 {
+        // GPU-worker mode never populates the legacy global cache. All
+        // upscaler engines are created and dropped inside an owner command.
+        return;
+    }
+    let cache = state.upscaler_cache.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        if let Ok(mut cache) = cache.try_lock() {
+            if let Some(mut engine) = cache.take() {
+                engine.unload();
+                tracing::info!("upscaler cache cleared");
+            }
+        }
+    })
+    .await
+    {
+        tracing::warn!(%error, "upscaler cache teardown task panicked");
+    }
+}
+
+async fn schedule_standalone_upscale(
+    state: &AppState,
+    model: String,
+    weights_path: std::path::PathBuf,
+    request: mold_core::UpscaleRequest,
+    progress_tx: Option<tokio::sync::mpsc::UnboundedSender<SseMessage>>,
+) -> Result<mold_core::UpscaleResponse, ApiError> {
+    let id = format!("standalone-upscale-{}", uuid::Uuid::new_v4());
+    let estimated_vram_bytes = std::fs::metadata(&weights_path)
+        .map(|metadata| metadata.len().saturating_add(2 << 30))
+        .unwrap_or(2 << 30);
+    let utility_plans = crate::scheduler::upscale_candidates(state, &model, &weights_path)
+        .map_err(|error| {
+            ApiError::generation_unavailable(format!(
+                "upscaler execution plan could not be frozen: {error}"
+            ))
+        })?;
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    let job = crate::gpu_pool::StandaloneUpscaleJob {
+        id: id.clone(),
+        model: model.clone(),
+        weights_path,
+        request,
+        progress_tx,
+        cancellation: mold_inference::InferenceCancellationToken::default(),
+        execution_plan: None,
+        result_tx,
+    };
+    let work = crate::gpu_pool::OwnerWork::StandaloneUpscale(Box::new(job));
+    state
+        .scheduled_work
+        .submit(
+            crate::scheduler::ScheduledOwnerWork::new(id, model, estimated_vram_bytes, work)
+                .with_utility_plans(utility_plans),
+        )
+        .await
+        .map_err(ApiError::generation_unavailable)?;
+    result_rx
+        .await
+        .map_err(|_| ApiError::internal("upscale owner worker dropped its result"))?
+        .map_err(|error| ApiError::internal(format!("upscale failed: {error}")))
+}
+
+async fn schedule_local_expansion(
+    state: &AppState,
+    config: mold_core::Config,
+    settings: mold_core::ExpandSettings,
+    prompt: String,
+    expand_config: mold_core::ExpandConfig,
+    preferred_gpu: Option<usize>,
+) -> Result<mold_core::ExpandResult, ApiError> {
+    let id = format!("prompt-expansion-{}", uuid::Uuid::new_v4());
+    let estimated_vram_bytes = 6_000_000_000;
+    let model = settings.model.clone();
+    #[cfg(feature = "expand")]
+    let utility_plans = crate::scheduler::prompt_expansion_candidates(state, &config, Some(&model))
+        .map_err(|error| {
+            ApiError::generation_unavailable(format!(
+                "prompt expansion execution plan could not be frozen: {error}"
+            ))
+        })?;
+    let cancellation = mold_inference::InferenceCancellationToken::default();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    let work = crate::gpu_pool::OwnerWork::PromptExpansion(Box::new(
+        crate::gpu_pool::PromptExpansionJob {
+            id: id.clone(),
+            parent_id: id.clone(),
+            config,
+            settings,
+            prompt,
+            expand_config,
+            cancellation,
+            #[cfg(feature = "expand")]
+            execution_plan: None,
+            result_tx,
+        },
+    ));
+    state
+        .scheduled_work
+        .submit(
+            crate::scheduler::ScheduledOwnerWork::new(id, model, estimated_vram_bytes, work)
+                .with_hard_ordinal(preferred_gpu)
+                .with_utility_plans({
+                    #[cfg(feature = "expand")]
+                    {
+                        utility_plans
+                    }
+                    #[cfg(not(feature = "expand"))]
+                    {
+                        Vec::new()
+                    }
+                }),
+        )
+        .await
+        .map_err(ApiError::generation_unavailable)?;
+    result_rx
+        .await
+        .map_err(|_| ApiError::internal("prompt expansion owner worker dropped its result"))?
+        .map_err(|error| ApiError::internal(format!("prompt expansion failed: {error}")))
+}
+
+// ── /api/generate ─────────────────────────────────────────────────────────────
+
+fn validate_live_server_batch_admission(
+    request: &mold_core::GenerateRequest,
+) -> Result<(), ApiError> {
+    crate::batch_runtime::validate_live_server_batch_size(request).map_err(|error| {
+        ApiError::with_code(
+            error.to_string(),
+            crate::batch_runtime::BATCH_OUTPUT_LIMIT_EXCEEDED_CODE,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+    })
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/generate",
+    tag = "generation",
+    request_body = mold_core::GenerateRequest,
+    responses(
+        (status = 200, description = "Singleton requests return generated media bytes with the matching image/video Content-Type; server-owned batches return application/json BatchGenerateResponse"),
+        (status = 404, description = "Model not downloaded"),
+        (status = 422, description = "Invalid request parameters"),
+        (status = 500, description = "Inference error"),
+        (status = 503, description = "Generation queue full"),
+    )
+)]
+// Singleton requests preserve the legacy raw-media response. Raw batch_size>1
+// requests use the authoritative scheduler and return one atomic JSON parent.
+async fn generate(
+    State(state): State<AppState>,
+    Json(mut req): Json<mold_core::GenerateRequest>,
+) -> Result<Response, ApiError> {
+    validate_live_server_batch_admission(&req)?;
+    // Capture before prepare_generation: prompt expansion mutates req.prompt,
+    // and history should hold what the user typed.
+    let typed = (
+        req.prompt.clone(),
+        req.negative_prompt.clone(),
+        req.model.clone(),
+    );
+    let (output_dir, dim_warning, preferred_gpu) = prepare_generation(&state, &mut req).await?;
+    record_prompt_history(&state, &typed.0, typed.1.as_deref(), &typed.2);
+
+    if req.batch_size > 1 {
+        if !state.scheduled_work.v2_authoritative() {
+            return Err(ApiError::validation(
+                "server-owned batches require authoritative scheduler V2",
+            ));
+        }
+        let output_dir = output_dir.ok_or_else(|| {
+            ApiError::validation(
+                "server-owned atomic batches require server gallery output to be enabled",
+            )
+        })?;
+        let authority = crate::batch_runtime::register_server_batch(&state);
+        let completed = crate::batch_runtime::spawn_server_batch(
+            state.clone(),
+            authority,
+            req,
+            output_dir,
+            crate::batch_runtime::ServerBatchDelivery::Json,
+        )
+        .await
+        .map_err(|_| ApiError::internal("server batch supervisor exited without a result"))?
+        .map_err(|error| ApiError::inference(format!("server batch failed: {error:#}")))?;
+        let crate::batch_runtime::CompletedServerBatch::Json(response) = completed else {
+            return Err(ApiError::internal(
+                "server batch supervisor returned the wrong delivery shape",
+            ));
+        };
+        return Ok(batch_generate_response(response));
+    }
+
+    tracing::info!(
+        model = %req.model,
+        prompt = %req.prompt,
+        width = req.width,
+        height = req.height,
+        steps = req.steps,
+        guidance = req.guidance,
+        seed = ?req.seed,
+        format = %req.resolved_output_format(),
+        lora = ?req.lora.as_ref().map(|l| &l.path),
+        lora_scale = ?req.lora.as_ref().map(|l| l.scale),
+        loras = ?req.loras.as_ref().map(|v| v.iter().map(|l| &l.path).collect::<Vec<_>>()),
+        "generate request"
+    );
+
+    // Submit to generation queue
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    // Non-streaming path still gets a registry entry so an HTTP client
+    // hanging on the response is visible via GET /api/queue alongside
+    // SSE clients. Cleanup happens unconditionally on every terminal
+    // path (drop guard in `gpu_worker::process_job`).
+    let job_id = uuid::Uuid::new_v4().to_string();
+    // Metadata-shaped request params ride the queue listing so any client
+    // can inspect the job and reuse its settings. `seed_pinned` records
+    // whether the request pinned a seed — metadata's required seed field
+    // can't distinguish an explicit 0 from "let the server pick".
+    let queue_metadata = Box::new(mold_core::OutputMetadata::from_generate_request(
+        &req,
+        req.seed.unwrap_or(0),
+        req.scheduler,
+        mold_core::build_info::version_string(),
+    ));
+    let cancel = state.job_registry.register_job(
+        &job_id,
+        &req.model,
+        preferred_gpu,
+        Some(req.seed.is_some()),
+        Some(queue_metadata),
+    );
+    let job = GenerationJob {
+        id: job_id.clone(),
+        request: req,
+        completion_payload: SseCompletionPayload::Full,
+        progress_tx: None,
+        result_tx,
+        output_dir,
+        batch_child: None,
+    };
+
+    let _position = state
+        .queue
+        .submit(job, state.queue_capacity)
+        .await
+        .inspect_err(|_| state.job_registry.remove(&job_id))
+        .map_err(submit_error_to_api)?;
+
+    // Wait for the queue worker to process the job — or for
+    // `DELETE /api/queue/:id` to cancel it while it's still queued.
+    // Returning here drops `result_rx`, so the worker's is_closed()
+    // check skips the job when it eventually reaches the head.
+    let result = tokio::select! {
+        result = result_rx => result
+            .map_err(|_| ApiError::internal("generation queue worker dropped the job"))?,
+        _ = cancel.notified() => {
+            return Err(ApiError::cancelled(format!(
+                "generation job {job_id} was cancelled while queued"
+            )));
+        }
+    };
+
+    match result {
+        Ok(job_result) => {
+            let img = job_result.image;
+            let response = job_result.response;
+            let content_type = HeaderValue::from_static(img.format.content_type());
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, content_type);
+            headers.insert(
+                "x-mold-seed-used",
+                HeaderValue::from_str(&response.seed_used.to_string()).map_err(|e| {
+                    ApiError::internal(format!("failed to serialize seed header: {e}"))
+                })?,
+            );
+            if let Some(ordinal) = response.gpu {
+                headers.insert(
+                    "x-mold-gpu",
+                    HeaderValue::from_str(&ordinal.to_string()).map_err(|e| {
+                        ApiError::internal(format!("failed to serialize gpu header: {e}"))
+                    })?,
+                );
+            }
+            if let Some(warning) = dim_warning {
+                match HeaderValue::from_str(&warning.replace('\n', " ")) {
+                    Ok(val) => {
+                        headers.insert("x-mold-dimension-warning", val);
+                    }
+                    Err(e) => {
+                        tracing::warn!("dimension warning could not be encoded as header: {e}");
+                    }
+                }
+            }
+            // For video responses, return the actual video data (not the thumbnail)
+            // and send video metadata in headers so the client can reconstruct VideoData.
+            let output_data = if let Some(ref video) = response.video {
+                let ct = HeaderValue::from_static(video.format.content_type());
+                headers.insert(header::CONTENT_TYPE, ct);
+                if let Ok(v) = HeaderValue::from_str(&video.frames.to_string()) {
+                    headers.insert("x-mold-video-frames", v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&video.fps.to_string()) {
+                    headers.insert("x-mold-video-fps", v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&video.width.to_string()) {
+                    headers.insert("x-mold-video-width", v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&video.height.to_string()) {
+                    headers.insert("x-mold-video-height", v);
+                }
+                if video.has_audio {
+                    headers.insert("x-mold-video-has-audio", HeaderValue::from_static("1"));
+                }
+                if let Some(dur) = video.duration_ms {
+                    if let Ok(v) = HeaderValue::from_str(&dur.to_string()) {
+                        headers.insert("x-mold-video-duration-ms", v);
+                    }
+                }
+                if let Some(sr) = video.audio_sample_rate {
+                    if let Ok(v) = HeaderValue::from_str(&sr.to_string()) {
+                        headers.insert("x-mold-video-audio-sample-rate", v);
+                    }
+                }
+                if let Some(ch) = video.audio_channels {
+                    if let Ok(v) = HeaderValue::from_str(&ch.to_string()) {
+                        headers.insert("x-mold-video-audio-channels", v);
+                    }
+                }
+                video.data.clone()
+            } else {
+                img.data
+            };
+            Ok((headers, output_data).into_response())
+        }
+        Err(err_msg) => {
+            // The multi-GPU dispatcher sends a queue-full error through result_tx
+            // when a per-worker channel is saturated; surface that as a proper 503
+            // instead of the generic INFERENCE_ERROR 500.
+            if err_msg.contains("queue is full") {
+                Err(ApiError::queue_full(err_msg))
+            } else {
+                Err(ApiError::inference(err_msg))
+            }
+        }
+    }
+}
+
+pub(crate) fn batch_generate_response(response: mold_core::BatchGenerateResponse) -> Response {
+    Json(response).into_response()
+}
+
+fn validate_generate_request(
+    req: &mold_core::GenerateRequest,
+    family_hint: Option<&str>,
+) -> Result<(), String> {
+    mold_core::validate_generate_request_with_family(req, family_hint)
+}
+
+async fn apply_default_metadata_setting(state: &AppState, req: &mut mold_core::GenerateRequest) {
+    if req.embed_metadata.is_some() {
+        return;
+    }
+
+    let config = state.config.read().await;
+    req.embed_metadata = Some(config.effective_embed_metadata(None));
+}
+
+/// Apply prompt expansion if `expand: true` is set on a generate request.
+async fn maybe_expand_prompt(
+    state: &AppState,
+    req: &mut mold_core::GenerateRequest,
+    preferred_gpu: Option<usize>,
+) -> Result<(), ApiError> {
+    if req.expand != Some(true) {
+        return Ok(());
+    }
+
+    let config = state.config.read().await;
+    let config_snapshot = config.clone();
+    let expand_settings = config.expand.clone().with_env_overrides();
+    if (state.scheduled_work.v2_authoritative() || state.gpu_pool.worker_count() > 0)
+        && expand_settings.is_local()
+    {
+        // The scheduler owns local expansion as a PromptExpansion dependency
+        // stage. Leaving the request untouched lets the parent enter the
+        // queue immediately; the coordinator freezes the expanded prompt
+        // before making Generation ready.
+        return Ok(());
+    }
+
+    // Resolve model family for prompt style
+    let model_family = config
+        .resolved_model_config(&req.model)
+        .family
+        .or_else(|| mold_core::manifest::find_manifest(&req.model).map(|m| m.family.clone()))
+        .unwrap_or_else(|| {
+            tracing::warn!(
+                model = %req.model,
+                "could not resolve model family for prompt expansion, defaulting to \"flux\""
+            );
+            "flux".to_string()
+        });
+
+    let expand_config = expand_settings.to_expand_config(&model_family, 1);
+    let original_prompt = req.prompt.clone();
+
+    // Drop config lock before blocking
+    drop(config);
+
+    let expander = create_server_expander(
+        &config_snapshot,
+        &expand_settings,
+        active_gpu_selection(state),
+        preferred_gpu,
+    )?;
+    let result =
+        tokio::task::spawn_blocking(move || expander.expand(&original_prompt, &expand_config))
+            .await
+            .map_err(|e| ApiError::internal(format!("expand task failed: {e}")))?
+            .map_err(|e| ApiError::internal(format!("prompt expansion failed: {e}")))?;
+
+    if let Some(expanded) = result.expanded.first() {
+        req.original_prompt = Some(req.prompt.clone());
+        req.prompt = expanded.clone();
+    }
+
+    Ok(())
+}
+
+/// Create the appropriate expander for server-side use.
+fn create_server_expander(
+    _config: &mold_core::Config,
+    settings: &mold_core::ExpandSettings,
+    _gpu_selection: GpuSelection,
+    _preferred_gpu: Option<usize>,
+) -> Result<Box<dyn mold_core::PromptExpander>, ApiError> {
+    if let Some(api_expander) = settings.create_api_expander() {
+        return Ok(Box::new(api_expander));
+    }
+
+    #[cfg(feature = "expand")]
+    {
+        match mold_inference::expand::LocalExpander::from_config(_config, Some(&settings.model)) {
+            Some(local) => Ok(Box::new(
+                local
+                    .with_gpu_selection(_gpu_selection)
+                    .with_preferred_gpu(_preferred_gpu),
+            )),
+            None => Err(ApiError::validation(
+                "local expand model not found — run: mold pull qwen3-expand".to_string(),
+            )),
+        }
+    }
+
+    #[cfg(not(feature = "expand"))]
+    {
+        Err(ApiError::validation(
+            "local prompt expansion not available — built without expand feature. \
+             Configure an API backend in [expand] settings."
+                .to_string(),
+        ))
+    }
+}
+
+/// Build the per-request expand config: settings-derived knobs plus the
+/// request's optional visual style (bake-and-clear — the style reaches the
+/// expander as a natural-language instruction, never a literal suffix).
+fn expand_config_for_request(
+    settings: &mold_core::ExpandSettings,
+    req: &mold_core::ExpandRequest,
+) -> mold_core::ExpandConfig {
+    let mut config = settings.to_expand_config(&req.model_family, req.variations);
+    config.style = req.style.clone();
+    config
+}
+
+// ── /api/expand ──────────────────────────────────────────────────────────────
+
+#[utoipa::path(
+    post,
+    path = "/api/expand",
+    tag = "generation",
+    request_body = mold_core::ExpandRequest,
+    responses(
+        (status = 200, description = "Expanded prompt(s)", body = mold_core::ExpandResponse),
+        (status = 422, description = "Invalid request parameters"),
+        (status = 500, description = "Expansion failed"),
+    )
+)]
+async fn expand_prompt(
+    State(state): State<AppState>,
+    Json(req): Json<mold_core::ExpandRequest>,
+) -> Result<Json<mold_core::ExpandResponse>, ApiError> {
+    if req.variations == 0 || req.variations > mold_core::expand::MAX_VARIATIONS {
+        return Err(ApiError::validation(format!(
+            "variations must be between 1 and {}",
+            mold_core::expand::MAX_VARIATIONS,
+        )));
+    }
+
+    let config = state.config.read().await;
+    let expand_settings = config.expand.clone().with_env_overrides();
+    let expand_config = expand_config_for_request(&expand_settings, &req);
+    let prompt = req.prompt.clone();
+    let config_snapshot = config.clone();
+    drop(config);
+
+    if state.gpu_pool.worker_count() > 0 && expand_settings.is_local() {
+        let result = schedule_local_expansion(
+            &state,
+            config_snapshot,
+            expand_settings,
+            prompt,
+            expand_config,
+            None,
+        )
+        .await?;
+        return Ok(Json(mold_core::ExpandResponse {
+            original: req.prompt,
+            expanded: result.expanded,
+        }));
+    }
+
+    let expander = create_server_expander(
+        &config_snapshot,
+        &expand_settings,
+        active_gpu_selection(&state),
+        None,
+    )?;
+    let result = tokio::task::spawn_blocking(move || expander.expand(&prompt, &expand_config))
+        .await
+        .map_err(|e| ApiError::internal(format!("expand task failed: {e}")))?
+        .map_err(|e| ApiError::internal(format!("prompt expansion failed: {e}")))?;
+
+    Ok(Json(mold_core::ExpandResponse {
+        original: req.prompt,
+        expanded: result.expanded,
+    }))
+}
+
+// ── /api/upscale ────────────────────────────────────────────────────────────
+
+async fn upscale(
+    State(state): State<AppState>,
+    Json(req): Json<mold_core::UpscaleRequest>,
+) -> Result<Json<mold_core::UpscaleResponse>, ApiError> {
+    ensure_generation_available(&state)?;
+    if !state.scheduled_work.v2_authoritative() {
+        ensure_schedulable_device(&state)?;
+    }
+    if let Err(msg) = mold_core::validate_upscale_request(&req) {
+        return Err(ApiError::validation(msg));
+    }
+
+    let model_name = mold_core::manifest::resolve_model_name(&req.model);
+
+    // Auto-pull upscaler model if not downloaded
+    let needs_pull = {
+        let config = state.config.read().await;
+        config
+            .models
+            .get(&model_name)
+            .and_then(|c| c.transformer.as_ref())
+            .is_none()
+    };
+    if needs_pull {
+        if mold_core::manifest::find_manifest(&model_name).is_none() {
+            return Err(ApiError::not_found(format!(
+                "unknown upscaler model '{}'. Run 'mold list' to see available models.",
+                model_name
+            )));
+        }
+        model_manager::pull_model(&state, &model_name, None).await?;
+    }
+
+    let config = state.config.read().await;
+    let weights_path = config
+        .models
+        .get(&model_name)
+        .and_then(|c| c.transformer.as_ref())
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "upscaler model '{}' not configured after pull",
+                model_name
+            ))
+        })?;
+    let weights_path = std::path::PathBuf::from(weights_path);
+    let model_name_owned = model_name.clone();
+    drop(config);
+
+    let resp = if state.scheduled_work.v2_authoritative() || state.gpu_pool.worker_count() > 0 {
+        schedule_standalone_upscale(&state, model_name_owned, weights_path, req, None).await?
+    } else {
+        let upscaler_cache = state.upscaler_cache.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<mold_core::UpscaleResponse> {
+            let mut cache = upscaler_cache.lock().unwrap_or_else(|e| e.into_inner());
+
+            // Reuse cached engine if same model.
+            let needs_new = cache
+                .as_ref()
+                .is_none_or(|e| e.model_name() != model_name_owned);
+            if needs_new {
+                let new_engine = mold_inference::create_upscale_engine(
+                    model_name_owned,
+                    weights_path,
+                    mold_inference::LoadStrategy::Eager,
+                    0,
+                )?;
+                if let Some(mut old_engine) = cache.take() {
+                    old_engine.unload();
+                }
+                *cache = Some(new_engine);
+            }
+
+            cache.as_mut().unwrap().upscale(&req)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("upscale task panicked: {e}")))?
+        .map_err(|e| ApiError::internal(format!("upscale failed: {e}")))?
+    };
+
+    Ok(Json(resp))
+}
+
+// ── /api/upscale/stream (SSE) ──────────────────────────────────────────────
+
+async fn upscale_stream(
+    State(state): State<AppState>,
+    Json(req): Json<mold_core::UpscaleRequest>,
+) -> Result<Sse<impl futures_core::Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
+    ensure_generation_available(&state)?;
+    if !state.scheduled_work.v2_authoritative() {
+        ensure_schedulable_device(&state)?;
+    }
+    if let Err(msg) = mold_core::validate_upscale_request(&req) {
+        return Err(ApiError::validation(msg));
+    }
+
+    let model_name = mold_core::manifest::resolve_model_name(&req.model);
+
+    // Check if model needs pulling before spawning the SSE stream
+    let needs_pull = {
+        let config = state.config.read().await;
+        config
+            .models
+            .get(&model_name)
+            .and_then(|c| c.transformer.as_ref())
+            .is_none()
+    };
+
+    // Validate the model exists in the manifest if we need to pull
+    if needs_pull && mold_core::manifest::find_manifest(&model_name).is_none() {
+        return Err(ApiError::not_found(format!(
+            "unknown upscaler model '{}'. Run 'mold list' to see available models.",
+            model_name
+        )));
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SseMessage>();
+    let model_name_owned = model_name.clone();
+    let state_clone = state.clone();
+    let upscaler_cache = state.upscaler_cache.clone();
+
+    tokio::spawn(async move {
+        // Auto-pull the upscaler model if not downloaded
+        if needs_pull {
+            let progress_tx = tx.clone();
+            let callback =
+                std::sync::Arc::new(move |event: mold_core::download::DownloadProgressEvent| {
+                    let sse_event = match event {
+                        mold_core::download::DownloadProgressEvent::Status { message } => {
+                            SseProgressEvent::Info { message }
+                        }
+                        mold_core::download::DownloadProgressEvent::FileStart {
+                            filename,
+                            file_index,
+                            total_files,
+                            size_bytes,
+                            batch_bytes_downloaded,
+                            batch_bytes_total,
+                            batch_elapsed_ms,
+                        } => SseProgressEvent::DownloadProgress {
+                            filename,
+                            file_index,
+                            total_files,
+                            bytes_downloaded: 0,
+                            bytes_total: size_bytes,
+                            batch_bytes_downloaded,
+                            batch_bytes_total,
+                            batch_elapsed_ms,
+                        },
+                        mold_core::download::DownloadProgressEvent::FileProgress {
+                            filename,
+                            file_index,
+                            bytes_downloaded,
+                            bytes_total,
+                            batch_bytes_downloaded,
+                            batch_bytes_total,
+                            batch_elapsed_ms,
+                        } => SseProgressEvent::DownloadProgress {
+                            filename,
+                            file_index,
+                            total_files: 0,
+                            bytes_downloaded,
+                            bytes_total,
+                            batch_bytes_downloaded,
+                            batch_bytes_total,
+                            batch_elapsed_ms,
+                        },
+                        mold_core::download::DownloadProgressEvent::FileDone {
+                            filename,
+                            file_index,
+                            total_files,
+                            batch_bytes_downloaded,
+                            batch_bytes_total,
+                            batch_elapsed_ms,
+                        } => SseProgressEvent::DownloadDone {
+                            filename,
+                            file_index,
+                            total_files,
+                            batch_bytes_downloaded,
+                            batch_bytes_total,
+                            batch_elapsed_ms,
+                        },
+                    };
+                    let _ = progress_tx.send(SseMessage::Progress(sse_event));
+                });
+
+            match model_manager::pull_model(&state_clone, &model_name_owned, Some(callback)).await {
+                Ok(_) => {
+                    let _ = tx.send(SseMessage::Progress(SseProgressEvent::PullComplete {
+                        model: model_name_owned.clone(),
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.send(SseMessage::Error(mold_core::SseErrorEvent {
+                        message: format!("failed to pull upscaler model: {}", e.error),
+                    }));
+                    return;
+                }
+            }
+        }
+
+        // Read weights path after potential pull
+        let weights_path = {
+            let config = state_clone.config.read().await;
+            config
+                .models
+                .get(&model_name_owned)
+                .and_then(|c| c.transformer.as_ref())
+                .map(std::path::PathBuf::from)
+        };
+
+        let Some(weights_path) = weights_path else {
+            let _ = tx.send(SseMessage::Error(mold_core::SseErrorEvent {
+                message: format!(
+                    "upscaler model '{}' not configured after pull",
+                    model_name_owned
+                ),
+            }));
+            return;
+        };
+
+        if state_clone.scheduled_work.v2_authoritative() || state_clone.gpu_pool.worker_count() > 0
+        {
+            match schedule_standalone_upscale(
+                &state_clone,
+                model_name_owned,
+                weights_path,
+                req,
+                Some(tx.clone()),
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let image_b64 =
+                        base64::engine::general_purpose::STANDARD.encode(&resp.image.data);
+                    let _ = tx.send(SseMessage::UpscaleComplete(
+                        mold_core::SseUpscaleCompleteEvent {
+                            image: image_b64,
+                            format: resp.image.format,
+                            model: resp.model,
+                            scale_factor: resp.scale_factor,
+                            original_width: resp.original_width,
+                            original_height: resp.original_height,
+                            upscale_time_ms: resp.upscale_time_ms,
+                        },
+                    ));
+                }
+                Err(error) => {
+                    let _ = tx.send(SseMessage::Error(mold_core::SseErrorEvent {
+                        message: error.error,
+                    }));
+                }
+            }
+            return;
+        }
+
+        let result = {
+            let model_name_for_cache = model_name_owned.clone();
+            let weights_path_for_cache = weights_path.clone();
+            let req_for_cache = req.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut cache = upscaler_cache.lock().unwrap();
+
+                let needs_new = cache
+                    .as_ref()
+                    .is_none_or(|e| e.model_name() != model_name_for_cache);
+                if needs_new {
+                    let _ = tx.send(SseMessage::Progress(
+                        mold_core::SseProgressEvent::StageStart {
+                            name: "Loading upscaler model".to_string(),
+                        },
+                    ));
+                    match mold_inference::create_upscale_engine(
+                        model_name_for_cache,
+                        weights_path_for_cache,
+                        mold_inference::LoadStrategy::Eager,
+                        0,
+                    ) {
+                        Ok(new_engine) => {
+                            if let Some(mut old_engine) = cache.take() {
+                                old_engine.unload();
+                            }
+                            *cache = Some(new_engine);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(SseMessage::Error(mold_core::SseErrorEvent {
+                                message: format!("failed to load upscaler: {e}"),
+                            }));
+                            return;
+                        }
+                    }
+                }
+
+                let engine = cache.as_mut().unwrap();
+                let tx_progress = tx.clone();
+                engine.set_on_progress(Box::new(move |event| {
+                    let sse_event: mold_core::SseProgressEvent = event.into();
+                    let _ = tx_progress.send(SseMessage::Progress(sse_event));
+                }));
+
+                match engine.upscale(&req_for_cache) {
+                    Ok(resp) => {
+                        let image_b64 =
+                            base64::engine::general_purpose::STANDARD.encode(&resp.image.data);
+                        let _ = tx.send(SseMessage::UpscaleComplete(
+                            mold_core::SseUpscaleCompleteEvent {
+                                image: image_b64,
+                                format: resp.image.format,
+                                model: resp.model,
+                                scale_factor: resp.scale_factor,
+                                original_width: resp.original_width,
+                                original_height: resp.original_height,
+                                upscale_time_ms: resp.upscale_time_ms,
+                            },
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(SseMessage::Error(mold_core::SseErrorEvent {
+                            message: format!("upscale failed: {e}"),
+                        }));
+                    }
+                }
+
+                engine.clear_on_progress();
+            })
+            .await
+        };
+
+        if let Err(e) = result {
+            tracing::error!("upscale task panicked: {e}");
+        }
+    });
+
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
+        .map(|msg| Ok::<_, Infallible>(sse_message_to_event(msg)));
+
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("ping"),
+    ))
+}
+
+// ── /api/generate/stream (SSE) ───────────────────────────────────────────────
+
+const SSE_PAYLOAD_HEADER: &str = "x-mold-sse-payload";
+
+pub(crate) fn requested_sse_completion_payload(
+    headers: &HeaderMap,
+) -> Result<SseCompletionPayload, ApiError> {
+    let Some(value) = headers.get(SSE_PAYLOAD_HEADER) else {
+        return Ok(SseCompletionPayload::Full);
+    };
+    match value.to_str().ok() {
+        Some("metadata-only") => Ok(SseCompletionPayload::MetadataOnly),
+        _ => Err(ApiError::validation(
+            "X-Mold-SSE-Payload must be 'metadata-only' when provided",
+        )),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/generate/stream",
+    tag = "generation",
+    request_body = mold_core::GenerateRequest,
+    params((
+        "X-Mold-SSE-Payload" = Option<String>,
+        Header,
+        description = "Set to metadata-only to omit encoded media and return the saved gallery filename"
+    )),
+    responses(
+        (status = 200, description = "SSE event stream with progress and result"),
+        (status = 404, description = "Model not downloaded"),
+        (status = 422, description = "Invalid request parameters"),
+        (status = 500, description = "Inference error"),
+        (status = 503, description = "Generation queue full"),
+    )
+)]
+async fn generate_stream(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut req): Json<mold_core::GenerateRequest>,
+) -> Result<Response, ApiError> {
+    let completion_payload = requested_sse_completion_payload(&headers)?;
+    validate_live_server_batch_admission(&req)?;
+    // Capture before prepare_generation: prompt expansion mutates req.prompt,
+    // and history should hold what the user typed.
+    let typed = (
+        req.prompt.clone(),
+        req.negative_prompt.clone(),
+        req.model.clone(),
+    );
+    let (output_dir, dim_warning, preferred_gpu) = prepare_generation(&state, &mut req).await?;
+    if completion_payload == SseCompletionPayload::MetadataOnly && output_dir.is_none() {
+        return Err(ApiError::validation(
+            "metadata-only SSE completions require server gallery output to be enabled",
+        ));
+    }
+    record_prompt_history(&state, &typed.0, typed.1.as_deref(), &typed.2);
+
+    if req.batch_size > 1 {
+        if !state.scheduled_work.v2_authoritative() {
+            return Err(ApiError::validation(
+                "server-owned batches require authoritative scheduler V2",
+            ));
+        }
+        let output_dir = output_dir.ok_or_else(|| {
+            ApiError::validation(
+                "server-owned atomic batches require server gallery output to be enabled",
+            )
+        })?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SseMessage>();
+        if let Some(warning) = dim_warning {
+            let _ = tx.send(SseMessage::Progress(SseProgressEvent::Info {
+                message: warning,
+            }));
+        }
+        let authority = crate::batch_runtime::register_server_batch(&state);
+        let parent_id = authority.id().to_string();
+        let position = state.job_registry.len();
+        let _ = tx.send(SseMessage::Progress(SseProgressEvent::Queued {
+            position,
+            id: parent_id,
+        }));
+        let state_clone = state.clone();
+        let result_rx = crate::batch_runtime::spawn_server_batch(
+            state_clone,
+            authority,
+            req,
+            output_dir,
+            crate::batch_runtime::ServerBatchDelivery::Sse(completion_payload),
+        );
+        tokio::spawn(async move {
+            match result_rx.await {
+                Ok(completed) => match completed {
+                    Ok(completed) => {
+                        if let crate::batch_runtime::CompletedServerBatch::Sse(event) = completed {
+                            let _ = tx.send(SseMessage::BatchComplete(Box::new(event)));
+                        } else {
+                            let _ = tx.send(SseMessage::Error(SseErrorEvent {
+                                message:
+                                    "server batch supervisor returned the wrong delivery shape"
+                                        .to_string(),
+                            }));
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(SseMessage::Error(SseErrorEvent {
+                            message: format!("server batch failed: {error:#}"),
+                        }));
+                    }
+                },
+                Err(_) => {
+                    let _ = tx.send(SseMessage::Error(SseErrorEvent {
+                        message: "server batch supervisor exited without a result".to_string(),
+                    }));
+                }
+            }
+        });
+        let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
+            .map(|message| Ok::<_, Infallible>(sse_message_to_event(message)));
+        return Ok(Sse::new(stream)
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(std::time::Duration::from_secs(15))
+                    .text("ping"),
+            )
+            .into_response());
+    }
+
+    tracing::info!(
+        model = %req.model,
+        prompt = %req.prompt,
+        "generate/stream request"
+    );
+
+    // Create SSE channel
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SseMessage>();
+
+    // Send dimension warning before queuing so the client sees it early
+    if let Some(warning) = dim_warning {
+        let _ = tx.send(SseMessage::Progress(SseProgressEvent::Info {
+            message: warning,
+        }));
+    }
+
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    // Assign a server-side ID and register before submit so the entry is
+    // visible to /api/queue from the moment we accept the request.
+    let job_id = uuid::Uuid::new_v4().to_string();
+    // Metadata-shaped request params ride the queue listing so any client
+    // can inspect the job and reuse its settings. `seed_pinned` records
+    // whether the request pinned a seed — metadata's required seed field
+    // can't distinguish an explicit 0 from "let the server pick".
+    let queue_metadata = Box::new(mold_core::OutputMetadata::from_generate_request(
+        &req,
+        req.seed.unwrap_or(0),
+        req.scheduler,
+        mold_core::build_info::version_string(),
+    ));
+    let cancel = state.job_registry.register_job(
+        &job_id,
+        &req.model,
+        preferred_gpu,
+        Some(req.seed.is_some()),
+        Some(queue_metadata),
+    );
+    let job = GenerationJob {
+        id: job_id.clone(),
+        request: req,
+        completion_payload,
+        progress_tx: Some(tx.clone()),
+        result_tx,
+        output_dir,
+        batch_child: None,
+    };
+
+    let position = state
+        .queue
+        .submit(job, state.queue_capacity)
+        .await
+        .inspect_err(|_| state.job_registry.remove(&job_id))
+        .map_err(submit_error_to_api)?;
+
+    // First event the client sees — carries the position AND the server
+    // ID so the SPA can later reconcile this job against /api/queue.
+    let _ = tx.send(SseMessage::Progress(SseProgressEvent::Queued {
+        position,
+        id: job_id,
+    }));
+
+    // Hold `tx` alive in a background task until the job completes, so the SSE
+    // stream never closes prematurely even if the queue worker hasn't received
+    // the job yet. A `DELETE /api/queue/:id` cancel resolves the select's
+    // second arm: emit a terminal error event, then drop both channel ends —
+    // dropping `result_rx` closes the job's result channel, which is what
+    // makes the queue worker/dispatcher skip the job when it dequeues it.
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = result_rx => {}
+            _ = cancel.notified() => {
+                let _ = tx.send(SseMessage::Error(SseErrorEvent {
+                    message: "cancelled".to_string(),
+                }));
+            }
+        }
+        drop(tx); // closes the SSE stream
+    });
+
+    // Build SSE stream from the channel receiver. Error events are terminal
+    // on this endpoint (the worker always follows them by resolving the
+    // job), so end the stream right after one — a cancelled job's queued
+    // `GenerationJob` still holds a sender clone, and without the explicit
+    // break the stream would stay open until the worker drained it.
+    let stream = async_stream::stream! {
+        let mut rx = rx;
+        while let Some(msg) = rx.recv().await {
+            let is_error = matches!(msg, SseMessage::Error(_));
+            yield Ok::<_, Infallible>(sse_message_to_event(msg));
+            if is_error {
+                break;
+            }
+        }
+    };
+
+    Ok(Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(std::time::Duration::from_secs(15))
+                .text("ping"),
+        )
+        .into_response())
+}
+
+// ── /api/models ───────────────────────────────────────────────────────────────
+
+#[utoipa::path(
+    get,
+    path = "/api/models",
+    tag = "models",
+    responses(
+        (status = 200, description = "List of available models", body = Vec<ModelInfoExtended>),
+    )
+)]
+async fn list_models(State(state): State<AppState>) -> Json<Vec<ModelInfoExtended>> {
+    Json(model_manager::list_models(&state).await)
+}
+
+async fn generate_estimate(
+    State(state): State<AppState>,
+    Json(req): Json<GenerateRequest>,
+) -> Result<Json<mold_core::GenerationMemoryEstimate>, ApiError> {
+    Ok(Json(
+        model_manager::estimate_generation_memory(&state, &req).await?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/generate/placement-preview",
+    tag = "generation",
+    request_body = mold_core::GenerationPlacementPreviewRequest,
+    responses(
+        (status = 200, description = "Read-only scheduler placement projection", body = mold_core::GenerationPlacementPreview)
+    )
+)]
+async fn generate_placement_preview(
+    State(state): State<AppState>,
+    Json(preview): Json<mold_core::GenerationPlacementPreviewRequest>,
+) -> Json<mold_core::GenerationPlacementPreview> {
+    Json(placement_preview_for_request(&state, preview.request, preview.copies).await)
+}
+
+pub(crate) async fn placement_preview_for_request(
+    state: &AppState,
+    request: GenerateRequest,
+    copies: u32,
+) -> mold_core::GenerationPlacementPreview {
+    let plan = state.scheduled_work.latest_plan();
+    let unavailable = |outcome: &str, reason: String| mold_core::GenerationPlacementPreview {
+        version: 1,
+        authoritative: false,
+        state_version: plan.as_ref().map_or(0, |plan| plan.state_version),
+        plan_version: plan.as_ref().map_or(0, |plan| plan.plan_version),
+        outcome: outcome.to_string(),
+        reason: Some(reason),
+        candidate: None,
+        stage_candidates: Vec::new(),
+        pending_downloads: Vec::new(),
+        missing_components: Vec::new(),
+    };
+    if !(1..=64).contains(&copies) {
+        let mut response = unavailable("infeasible", "copies must be between 1 and 64".to_string());
+        response.authoritative = true;
+        return response;
+    }
+    let has_post_upscale = request
+        .upscale_model
+        .as_deref()
+        .is_some_and(|model| !model.trim().is_empty());
+    let has_local_expansion = request.expand == Some(true)
+        && state
+            .config
+            .read()
+            .await
+            .expand
+            .clone()
+            .with_env_overrides()
+            .is_local();
+    if has_local_expansion || has_post_upscale {
+        return unavailable(
+            "unsupported",
+            "exact utility CPU/GPU placement plans are not available on this server".to_string(),
+        );
+    }
+    if !state.scheduled_work.v2_authoritative()
+        || !state.scheduled_work.placement_preview_available()
+    {
+        return unavailable(
+            "unsupported",
+            "authoritative scheduler placement preview is unavailable".to_string(),
+        );
+    }
+    let prepared =
+        match crate::variant_dependencies::prepare_execution_inputs_existing_only(state, &request)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let mut response = unavailable("infeasible", error);
+                response.authoritative = true;
+                response.missing_components = missing_model_components(state, &request.model).await;
+                return response;
+            }
+        };
+    match state
+        .scheduled_work
+        .preview_placement(request, copies, prepared)
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => unavailable("temporarily_unavailable", error),
+    }
+}
+
+async fn missing_model_components(
+    state: &AppState,
+    model: &str,
+) -> Vec<mold_core::ModelComponentStatus> {
+    match model_manager::model_component_status_existing_only(state, model).await {
+        Ok(status) => status
+            .components
+            .into_iter()
+            .filter(|component| !component.present)
+            .collect(),
+        Err(error) => {
+            tracing::warn!(
+                model,
+                error = %error.error,
+                "strictly local component inspection failed during placement preview"
+            );
+            if mold_catalog::resolve::looks_like_catalog_id(model) {
+                vec![mold_core::ModelComponentStatus {
+                    kind: "transformer".to_string(),
+                    name: "primary checkpoint".to_string(),
+                    present: false,
+                    path: None,
+                    repair_model: Some(model.to_string()),
+                    options: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
+async fn model_components(
+    State(state): State<AppState>,
+    Path(model): Path<String>,
+) -> Result<Json<mold_core::ModelComponentsResponse>, ApiError> {
+    Ok(Json(
+        model_manager::model_component_status(&state, &model).await?,
+    ))
+}
+
+// ── /api/models/load ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct LoadModelBody {
+    #[schema(example = "flux-schnell:q8")]
+    pub model: String,
+    /// Target GPU ordinal (multi-GPU only). If omitted, the server uses its
+    /// default placement strategy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<usize>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/models/load",
+    tag = "models",
+    request_body = LoadModelBody,
+    responses(
+        (status = 200, description = "Model loaded successfully"),
+        (status = 404, description = "Model not downloaded"),
+        (status = 400, description = "Unknown model"),
+        (status = 500, description = "Failed to load model"),
+    )
+)]
+async fn load_model(
+    State(state): State<AppState>,
+    Json(body): Json<LoadModelBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    ensure_schedulable_device(&state)?;
+    if let Err(e) = model_manager::install_catalog_model(&state, &body.model).await {
+        return Err(model_manager::install_error_to_api_error(&e));
+    }
+    let _ = model_manager::check_model_available(&state, &body.model).await?;
+
+    // Multi-GPU path: route through the pool.
+    if state.gpu_pool.worker_count() > 0 {
+        if let Some(ordinal) = body.gpu {
+            if !state
+                .gpu_pool
+                .schedulable_workers()
+                .iter()
+                .any(|worker| worker.gpu.ordinal == ordinal)
+            {
+                return Err(ApiError::not_found(format!(
+                    "no GPU worker with ordinal {ordinal}"
+                )));
+            }
+        }
+        let config_snapshot = state.config.read().await.clone();
+        let model_name = body.model.clone();
+        let id = format!("admin-model-load-{}", uuid::Uuid::new_v4());
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let work = crate::gpu_pool::OwnerWork::AdminModelLoad(Box::new(
+            crate::gpu_pool::AdminModelLoadJob {
+                id: id.clone(),
+                model: model_name.clone(),
+                config: config_snapshot,
+                result_tx,
+            },
+        ));
+        state
+            .scheduled_work
+            .submit(
+                crate::scheduler::ScheduledOwnerWork::new(
+                    id,
+                    model_name,
+                    crate::queue::estimate_model_vram(&body.model),
+                    work,
+                )
+                .with_hard_ordinal(body.gpu)
+                .with_priority(mold_scheduler::PriorityClass::Admin),
+            )
+            .await
+            .map_err(ApiError::generation_unavailable)?;
+        result_rx
+            .await
+            .map_err(|_| ApiError::internal("model-load owner worker dropped its result"))?
+            .map_err(|e| ApiError::internal(format!("model load error: {e}")))?;
+
+        tracing::info!(
+            model = %body.model,
+            gpu = ?body.gpu,
+            "model loaded via API"
+        );
+        return Ok(StatusCode::OK);
+    }
+
+    // Legacy single-GPU path (no workers discovered). No resolution context
+    // here — admin load uses size-only peak via the `None` hint.
+    model_manager::ensure_model_ready(&state, &body.model, None, None, false).await?;
+    tracing::info!(model = %body.model, gpu = ?body.gpu, "model loaded via API (legacy)");
+    Ok(StatusCode::OK)
+}
+
+// ── /api/models/pull ──────────────────────────────────────────────────────────
+
+#[utoipa::path(
+    post,
+    path = "/api/models/pull",
+    tag = "models",
+    request_body = LoadModelBody,
+    responses(
+        (status = 200, description = "Model pulled (SSE stream or plain text)"),
+        (status = 400, description = "Unknown model"),
+        (status = 500, description = "Download failed"),
+    )
+)]
+async fn pull_model_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<LoadModelBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let wants_sse = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"));
+
+    if body.model.starts_with("cv:") || body.model.starts_with("hf:") {
+        if let Err(e) = model_manager::install_catalog_model(&state, &body.model).await {
+            return Err(model_manager::install_error_to_api_error(&e));
+        }
+        if model_manager::check_model_available(&state, &body.model)
+            .await
+            .is_ok()
+        {
+            return Ok(PullResponse::Text(format!(
+                "model '{}' is already present",
+                body.model
+            )));
+        }
+        let companion_names = {
+            let intents = state.catalog_intents.read().await;
+            intents
+                .get(&body.model)
+                .map(|intent| {
+                    intent
+                        .companions
+                        .iter()
+                        .map(|companion| companion.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let models_dir = state.config.read().await.resolved_models_dir();
+        let companion_jobs = crate::catalog_api::enqueue_missing_companions(
+            &companion_names,
+            &models_dir,
+            &state.downloads,
+            Some(&body.model),
+            None,
+        )
+        .await;
+        let primary_job = crate::catalog_api::enqueue_catalog_primary_repair(&state, &body.model)
+            .await
+            .map_err(|(status, msg)| ApiError::internal_with_status(msg, status))?;
+        if !companion_jobs.is_empty() || primary_job.is_some() {
+            let primary_count = usize::from(primary_job.is_some());
+            return Ok(PullResponse::Text(format!(
+                "queued repair for model '{}' ({} primary job(s), {} companion job(s))",
+                body.model,
+                primary_count,
+                companion_jobs.len()
+            )));
+        }
+        model_manager::check_model_available(&state, &body.model).await?;
+        return Ok(PullResponse::Text(format!(
+            "model '{}' is already present",
+            body.model
+        )));
+    }
+
+    // Enqueue via the queue. Treat idempotent AlreadyPresent as success.
+    let (job_id, _position) = match state.downloads.enqueue(body.model.clone()).await {
+        Ok((id, pos, _)) => (id, pos),
+        Err(crate::downloads::EnqueueError::UnknownModel(_)) => {
+            return Err(ApiError::unknown_model(format!(
+                "unknown model '{}'. Run 'mold list' to see available models.",
+                body.model
+            )));
+        }
+        Err(crate::downloads::EnqueueError::LockPoisoned) => {
+            return Err(ApiError::internal("download queue state is corrupt"));
+        }
+    };
+
+    if !wants_sse {
+        // Await terminal event for this job, return plain text.
+        let mut rx = state.downloads.subscribe();
+        loop {
+            match rx.recv().await {
+                Ok(mold_core::types::DownloadEvent::JobDone { id, model }) if id == job_id => {
+                    return Ok(PullResponse::Text(format!(
+                        "model '{model}' pulled successfully"
+                    )));
+                }
+                Ok(mold_core::types::DownloadEvent::JobFailed { id, error }) if id == job_id => {
+                    return Err(ApiError::internal(format!(
+                        "failed to pull model '{}': {error}",
+                        body.model
+                    )));
+                }
+                Ok(mold_core::types::DownloadEvent::JobCancelled { id }) if id == job_id => {
+                    return Err(ApiError::internal(format!(
+                        "pull of '{}' was cancelled",
+                        body.model
+                    )));
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return Err(ApiError::internal("download queue channel closed"));
+                }
+            }
+        }
+    }
+
+    // SSE: re-emit queue events shaped like the legacy SseProgressEvent::DownloadProgress
+    // so the TUI's existing consumer continues to work unchanged.
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<SseMessage>();
+    let mut events = state.downloads.subscribe();
+    let model_for_cb = body.model.clone();
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(mold_core::types::DownloadEvent::Started {
+                    id,
+                    files_total,
+                    bytes_total,
+                }) if id == job_id => {
+                    let _ = tx.send(SseMessage::Progress(SseProgressEvent::DownloadProgress {
+                        filename: String::new(),
+                        file_index: 0,
+                        total_files: files_total,
+                        bytes_downloaded: 0,
+                        bytes_total,
+                        batch_bytes_downloaded: 0,
+                        batch_bytes_total: bytes_total,
+                        batch_elapsed_ms: 0,
+                    }));
+                }
+                Ok(mold_core::types::DownloadEvent::Progress {
+                    id,
+                    files_done,
+                    bytes_done,
+                    current_file,
+                }) if id == job_id => {
+                    let _ = tx.send(SseMessage::Progress(SseProgressEvent::DownloadProgress {
+                        filename: current_file.unwrap_or_default(),
+                        file_index: files_done,
+                        total_files: 0,
+                        bytes_downloaded: bytes_done,
+                        bytes_total: 0,
+                        batch_bytes_downloaded: bytes_done,
+                        batch_bytes_total: 0,
+                        batch_elapsed_ms: 0,
+                    }));
+                }
+                Ok(mold_core::types::DownloadEvent::JobDone { id, .. }) if id == job_id => {
+                    let _ = tx.send(SseMessage::Progress(SseProgressEvent::PullComplete {
+                        model: model_for_cb.clone(),
+                    }));
+                    break;
+                }
+                Ok(mold_core::types::DownloadEvent::JobFailed { id, error }) if id == job_id => {
+                    let _ = tx.send(SseMessage::Error(SseErrorEvent { message: error }));
+                    break;
+                }
+                Ok(mold_core::types::DownloadEvent::JobCancelled { id }) if id == job_id => {
+                    let _ = tx.send(SseMessage::Error(SseErrorEvent {
+                        message: "pull cancelled".into(),
+                    }));
+                    break;
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
+        .map(|msg| Ok::<_, Infallible>(sse_message_to_event(msg)));
+
+    Ok(PullResponse::Sse(
+        Sse::new(stream)
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(std::time::Duration::from_secs(15))
+                    .text("ping"),
+            )
+            .into_response(),
+    ))
+}
+
+/// Response type that can be either SSE stream or plain text.
+enum PullResponse {
+    Sse(axum::response::Response),
+    Text(String),
+}
+
+impl IntoResponse for PullResponse {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            PullResponse::Sse(resp) => resp,
+            PullResponse::Text(text) => text.into_response(),
+        }
+    }
+}
+
+// ── /api/models/unload ────────────────────────────────────────────────────────
+
+/// Optional request body for unload — clients may specify a model or GPU target.
+/// An empty body (or no body) unloads the active model on the legacy path.
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
+pub struct UnloadRequest {
+    /// Specific model to unload. If omitted, the active model is unloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Target GPU ordinal (multi-GPU only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<usize>,
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/models/unload",
+    tag = "models",
+    request_body(content = Option<UnloadRequest>, content_type = "application/json"),
+    responses(
+        (status = 200, description = "Model unloaded or no model was loaded", body = String),
+    )
+)]
+async fn unload_model(
+    State(state): State<AppState>,
+    body: Option<Json<UnloadRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    tracing::debug!(model = ?req.model, gpu = ?req.gpu, "unload request");
+    // Multi-GPU path: target specific GPU or model across the pool.
+    if state.gpu_pool.worker_count() > 0 {
+        // Select the workers to unload from.
+        let targets: Vec<_> = match (req.gpu, req.model.as_deref()) {
+            (Some(ordinal), _) => state
+                .gpu_pool
+                .workers
+                .iter()
+                .filter(|w| w.gpu.ordinal == ordinal)
+                .collect(),
+            (None, Some(model)) => state
+                .gpu_pool
+                .workers
+                .iter()
+                .filter(|w| {
+                    w.resident_model
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_deref()
+                        == Some(model)
+                })
+                .collect(),
+            (None, None) => state.gpu_pool.worker_snapshot(),
+        };
+
+        if targets.is_empty() {
+            return Ok((StatusCode::OK, "no model loaded".to_string()));
+        }
+
+        let mut unloaded_pairs: Vec<(usize, String)> = Vec::new();
+        for worker in targets {
+            let id = format!("admin-model-unload-{}", uuid::Uuid::new_v4());
+            let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+            let work = crate::gpu_pool::OwnerWork::AdminModelUnload(Box::new(
+                crate::gpu_pool::AdminModelUnloadJob {
+                    id: id.clone(),
+                    model: req.model.clone(),
+                    evict_cached: false,
+                    result_tx,
+                },
+            ));
+            state
+                .scheduled_work
+                .submit(
+                    crate::scheduler::ScheduledOwnerWork::new(
+                        id,
+                        req.model
+                            .clone()
+                            .unwrap_or_else(|| "admin-unload".to_string()),
+                        0,
+                        work,
+                    )
+                    .with_hard_ordinal(Some(worker.gpu.ordinal))
+                    .with_priority(mold_scheduler::PriorityClass::Admin),
+                )
+                .await
+                .map_err(ApiError::generation_unavailable)?;
+            let result = result_rx
+                .await
+                .map_err(|_| ApiError::internal("model-unload owner worker dropped its result"))?
+                .map_err(|error| ApiError::internal(format!("unload failed: {error}")))?;
+            if let Some(name) = result {
+                unloaded_pairs.push((worker.gpu.ordinal, name));
+            }
+        }
+
+        let msg = if unloaded_pairs.is_empty() {
+            "no model loaded".to_string()
+        } else {
+            let joined: Vec<String> = unloaded_pairs
+                .iter()
+                .map(|(o, m)| format!("gpu{o}:{m}"))
+                .collect();
+            format!("unloaded {}", joined.join(", "))
+        };
+        return Ok((StatusCode::OK, msg));
+    }
+
+    // Legacy single-GPU path.
+    clear_global_upscaler_cache(&state).await;
+    Ok((StatusCode::OK, model_manager::unload_model(&state).await))
+}
+
+// ── DELETE /api/models/:model ─────────────────────────────────────────────────
+
+/// True when an engine for `canonical` is currently GPU-resident (or mid-
+/// generation) anywhere on this server — the single-GPU cache, any pool
+/// worker's cache, or an active-generation snapshot on either path.
+async fn model_is_gpu_resident(state: &AppState, canonical: &str) -> bool {
+    {
+        let cache = state.model_cache.lock().await;
+        if cache.active_model() == Some(canonical) {
+            return true;
+        }
+    }
+    if state
+        .active_generation
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|g| g.model == canonical)
+    {
+        return true;
+    }
+    for worker in &state.gpu_pool.workers {
+        if let Ok(active) = worker.active_generation.read() {
+            if active.as_ref().is_some_and(|g| g.model == canonical) {
+                return true;
+            }
+        }
+        if let Ok(resident) = worker.resident_model.read() {
+            if resident.as_deref() == Some(canonical) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Remove a downloaded model's files — the HTTP counterpart of `mold rm`.
+///
+/// Ref-counts every file path across all installed models and deletes only
+/// paths exclusively owned by this model; components still referenced by
+/// another downloaded model (shared T5/CLIP/Qwen encoders, VAEs) are kept
+/// and reported in `kept` with the surviving referents. hf-hub cache blobs
+/// hardlinked to the deleted clean paths are removed too, so `freed_bytes`
+/// reflects real disk savings.
+#[utoipa::path(
+    delete,
+    path = "/api/models/{model}",
+    tag = "models",
+    params(("model" = String, Path, description = "Model name (e.g. flux-schnell:q8)")),
+    responses(
+        (status = 200, description = "Model removed", body = mold_core::ModelRemovalResponse),
+        (status = 404, description = "Model not installed"),
+        (status = 409, description = "Model is currently loaded — unload it first"),
+    )
+)]
+async fn delete_model(
+    State(state): State<AppState>,
+    Path(model): Path<String>,
+) -> Result<Json<mold_core::ModelRemovalResponse>, ApiError> {
+    let canonical = mold_core::manifest::resolve_model_name(&model);
+
+    // Refuse while the model is GPU-resident — there is no safe way to pull
+    // files out from under a loaded engine. Check the raw input too: engines
+    // register under their own model_name, which for non-manifest models may
+    // not round-trip through resolve_model_name. (Best-effort check: a load
+    // that races past it just keeps working off its already-open mmaps.)
+    if model_is_gpu_resident(&state, &canonical).await
+        || (model != canonical && model_is_gpu_resident(&state, &model).await)
+    {
+        return Err(ApiError::with_code(
+            format!(
+                "model '{canonical}' is currently loaded; unload it first (DELETE /api/models/unload)"
+            ),
+            "MODEL_LOADED",
+            StatusCode::CONFLICT,
+        ));
+    }
+
+    // Hold the config write lock across plan + delete so a concurrent pull
+    // or placement write can't interleave with the removal.
+    let mut config = state.config.write().await;
+    let in_config = config.models.contains_key(&canonical);
+    if !in_config && !config.manifest_model_is_downloaded(&canonical) {
+        return Err(ApiError::with_code(
+            format!("model '{canonical}' is not installed"),
+            "UNKNOWN_MODEL",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+
+    tracing::info!(model = %canonical, "model removal requested");
+    let plan = mold_core::removal::plan_removal(&config, &canonical);
+    let outcome = mold_core::removal::execute_removal(&config, &plan);
+    for warning in &outcome.warnings {
+        tracing::warn!(model = %canonical, "model removal: {warning}");
+    }
+
+    mold_core::download::remove_pulling_marker(&canonical);
+    if in_config {
+        config.remove_model(&canonical);
+        if let Err(e) = config.save() {
+            tracing::warn!("failed to persist model removal to config.toml: {e}");
+        }
+    }
+    drop(config);
+
+    // Evict any parked (non-GPU-resident) engine so a later request can't
+    // reactivate an engine whose files are gone.
+    {
+        let mut cache = state.model_cache.lock().await;
+        let _ = cache.remove(&canonical);
+    }
+    for worker in &state.gpu_pool.workers {
+        let id = format!("admin-model-evict-{}", uuid::Uuid::new_v4());
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let work = crate::gpu_pool::OwnerWork::AdminModelUnload(Box::new(
+            crate::gpu_pool::AdminModelUnloadJob {
+                id: id.clone(),
+                model: Some(canonical.clone()),
+                evict_cached: true,
+                result_tx,
+            },
+        ));
+        state
+            .scheduled_work
+            .submit(
+                crate::scheduler::ScheduledOwnerWork::new(id, canonical.clone(), 0, work)
+                    .with_hard_ordinal(Some(worker.gpu.ordinal))
+                    .with_priority(mold_scheduler::PriorityClass::Admin),
+            )
+            .await
+            .map_err(ApiError::generation_unavailable)?;
+        result_rx
+            .await
+            .map_err(|_| ApiError::internal("model-eviction owner worker dropped its result"))?
+            .map_err(|error| ApiError::internal(format!("model eviction failed: {error}")))?;
+    }
+
+    let kept = plan
+        .shared_files
+        .iter()
+        .map(|(path, used_by)| mold_core::KeptComponent {
+            component: path.clone(),
+            used_by: used_by.clone(),
+        })
+        .collect();
+
+    Ok(Json(mold_core::ModelRemovalResponse {
+        removed: outcome.removed,
+        kept,
+        freed_bytes: outcome.freed_bytes,
+    }))
+}
+
+// ── /api/status ───────────────────────────────────────────────────────────────
+
+/// Disk usage for the filesystem holding `dir`: among mounts that are a
+/// prefix of the path, the longest one wins (`/data/models` must resolve to
+/// the `/data` mount, not `/`). `None` when no mount matches.
+fn disk_usage_for_path(
+    disks: &[(std::path::PathBuf, u64, u64)],
+    dir: &std::path::Path,
+) -> Option<DiskUsage> {
+    disks
+        .iter()
+        .filter(|(mount, _, _)| dir.starts_with(mount))
+        .max_by_key(|(mount, _, _)| mount.as_os_str().len())
+        .map(|&(_, total_bytes, free_bytes)| DiskUsage {
+            total_bytes,
+            free_bytes,
+        })
+}
+
+/// Resolve symlinks in the models dir before mount matching — a symlinked
+/// models dir (`ln -s /Volumes/Big/models ~/.mold/models`) must report the
+/// target's volume, not the symlink's. Falls back to the literal path when
+/// canonicalization fails (missing dir, permissions).
+fn canonical_models_dir(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+/// Snapshot disk stats for the filesystem backing the models dir. Blocking:
+/// canonicalize hits the filesystem and the disk refresh calls statvfs(2) on
+/// every mount (which can stall on wedged FUSE mounts) — callers on the async
+/// path must wrap this in `spawn_blocking`.
+fn models_disk_usage(dir: &std::path::Path) -> Option<DiskUsage> {
+    let dir = canonical_models_dir(dir);
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let entries: Vec<(std::path::PathBuf, u64, u64)> = disks
+        .list()
+        .iter()
+        .map(|d| {
+            (
+                d.mount_point().to_path_buf(),
+                d.total_space(),
+                d.available_space(),
+            )
+        })
+        .collect();
+    disk_usage_for_path(&entries, &dir)
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/status",
+    tag = "server",
+    responses(
+        (status = 200, description = "Server status", body = ServerStatus),
+    )
+)]
+async fn server_status(State(state): State<AppState>) -> Json<ServerStatus> {
+    // Disk stats are blocking syscalls (canonicalize + statvfs per mount, and
+    // statvfs can hang outright on a wedged FUSE mount) — never run or await
+    // them on the request path. Serve the cached snapshot; when it has gone
+    // stale, the single winning request kicks a background refresh. The first
+    // poll after boot reports no disk stats — pollers pick them up next round.
+    let (models_disk, needs_disk_refresh) = state.models_disk_cache.read();
+    if needs_disk_refresh {
+        let cache = state.models_disk_cache.clone();
+        let models_dir = state.config.read().await.resolved_models_dir();
+        tokio::task::spawn_blocking(move || cache.store(models_disk_usage(&models_dir)));
+    }
+
+    // One registry snapshot backs both the additive device API and legacy
+    // status projections. It reads only the 1 Hz telemetry cache and worker
+    // atomics/locks; status never shells out or queries CUDA.
+    let devices = current_device_state(&state);
+    let gpu_statuses =
+        crate::device_registry::DeviceRegistry::legacy_gpu_status_from_snapshot(&devices);
+    let has_gpus = !gpu_statuses.is_empty();
+    let has_device_inventory = !devices.devices.is_empty();
+
+    // Collect loaded models from GPU workers.
+    let gpu_models_loaded: Vec<String> = gpu_statuses
+        .iter()
+        .filter_map(|g| g.loaded_model.clone())
+        .collect();
+    let gpu_busy = gpu_statuses
+        .iter()
+        .any(|g| g.state == GpuWorkerState::Generating);
+
+    // Pull current_generation from the first busy worker (multi-GPU) or
+    // from the legacy snapshot.
+    let multi_gpu_current_gen = if has_gpus {
+        state.gpu_pool.workers.iter().find_map(|w| {
+            let gen = w.active_generation.read().ok()?;
+            gen.as_ref().map(|g| ActiveGenerationStatus {
+                model: g.model.clone(),
+                prompt_sha256: g.prompt_sha256.clone(),
+                started_at_unix_ms: g.started_at_unix_ms,
+                elapsed_ms: g.started_at.elapsed().as_millis() as u64,
+            })
+        })
+    } else {
+        None
+    };
+
+    // Fall back to legacy single-GPU snapshot for backwards compat.
+    let (models_loaded, busy, current_generation) = if has_gpus {
+        (gpu_models_loaded, gpu_busy, multi_gpu_current_gen)
+    } else {
+        let snapshot = state.model_cache.lock().await.snapshot();
+        let models = match (snapshot.model_name, snapshot.is_loaded) {
+            (Some(model_name), true) => vec![model_name],
+            _ => vec![],
+        };
+        let gen = state
+            .active_generation
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|active| ActiveGenerationStatus {
+                model: active.model.clone(),
+                prompt_sha256: active.prompt_sha256.clone(),
+                started_at_unix_ms: active.started_at_unix_ms,
+                elapsed_ms: active.started_at.elapsed().as_millis() as u64,
+            });
+        let is_busy = gen.is_some();
+        (models, is_busy, gen)
+    };
+
+    Json(ServerStatus {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        git_sha: if mold_core::build_info::GIT_SHA == "unknown" {
+            None
+        } else {
+            Some(mold_core::build_info::GIT_SHA.to_string())
+        },
+        build_date: if mold_core::build_info::BUILD_DATE == "unknown" {
+            None
+        } else {
+            Some(mold_core::build_info::BUILD_DATE.to_string())
+        },
+        models_loaded,
+        busy,
+        current_generation,
+        gpu_info: crate::device_registry::DeviceRegistry::legacy_gpu_info(&devices),
+        uptime_secs: state.start_time.elapsed().as_secs(),
+        hostname: hostname::get().ok().and_then(|h| h.into_string().ok()),
+        memory_status: crate::device_registry::DeviceRegistry::legacy_memory_status(&devices),
+        gpus: if has_device_inventory {
+            Some(gpu_statuses)
+        } else {
+            None
+        },
+        queue_depth: Some(state.queue.pending()),
+        queue_capacity: Some(state.queue_capacity),
+        queue_paused: Some(state.queue_pause.is_paused()),
+        instance_id: Some(state.instance_id.as_ref().clone()),
+        models_disk,
+    })
+}
+
+/// Stable read-only inventory of every runtime-visible device. Unsupported
+/// telemetry stays null and the handler never performs device discovery.
+#[utoipa::path(
+    get,
+    path = "/api/devices",
+    tag = "server",
+    responses(
+        (status = 200, description = "Runtime-visible device inventory", body = DeviceState),
+    )
+)]
+async fn list_devices(State(state): State<AppState>) -> Json<DeviceState> {
+    Json(current_device_state(&state))
+}
+
+pub(crate) fn current_device_state(state: &AppState) -> DeviceState {
+    let resources = state.resources.latest();
+    let mut snapshot =
+        state
+            .device_registry
+            .snapshot(&state.gpu_pool, resources.as_ref(), &state.job_registry);
+    let authoritative_v2 = state.scheduled_work.v2_authoritative();
+    if !authoritative_v2 {
+        // Legacy and observe modes keep their restart-time workers as the
+        // runtime authority. A persisted V2 preference must never make an
+        // actively dispatching legacy worker appear disabled.
+        for device in &mut snapshot.devices {
+            let live_worker = device
+                .ordinal
+                .and_then(|ordinal| state.gpu_pool.worker_by_ordinal(ordinal));
+            if live_worker.is_some() {
+                // Only administrative ownership rolls back outside
+                // authoritative V2. Health, cooldowns, routing eligibility,
+                // and their reason remain the registry's authority.
+                device.admin_state = mold_core::DeviceAdminState::Enabled;
+            }
+        }
+    }
+    annotate_restart_required(state, &mut snapshot);
+    if authoritative_v2 {
+        if let Some(plan) = state.scheduled_work.latest_plan() {
+            snapshot.plan_version = plan.plan_version;
+            for device in &mut snapshot.devices {
+                device.planned_work_ids = plan
+                    .work_items
+                    .iter()
+                    .filter(|work| work.planned_device_id.as_deref() == Some(device.id.as_str()))
+                    .map(|work| work.work_id.clone())
+                    .collect();
+            }
+        }
+    }
+    snapshot
+}
+
+fn annotate_restart_required(state: &AppState, snapshot: &mut DeviceState) {
+    if state.scheduled_work.v2_authoritative() {
+        return;
+    }
+    let live_owners: std::collections::BTreeSet<String> = state
+        .gpu_pool
+        .worker_snapshot()
+        .iter()
+        .map(|worker| crate::scheduler::worker_device_id(worker))
+        .collect();
+    for device in &mut snapshot.devices {
+        device.restart_required = device.desired_enabled
+            && device.admin_state != DeviceAdminState::StartupExcluded
+            && !live_owners.contains(&device.id)
+            && !state.gpu_pool.workers.is_starting(&device.id);
+    }
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/devices/{id}",
+    tag = "server",
+    params(("id" = String, Path, description = "Opaque stable device ID")),
+    request_body = DeviceMutationRequest,
+    responses(
+        (status = 200, description = "Requested lifecycle state reached"),
+        (status = 202, description = "Device is draining or starting"),
+        (status = 404, description = "Unknown stable device ID"),
+        (status = 409, description = "Runtime lifecycle unavailable in this dispatch mode"),
+        (status = 503, description = "Fresh owner thread could not be started"),
+    )
+)]
+async fn patch_device(
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    request_id: Option<Extension<crate::request_id::RequestId>>,
+    authenticated: Option<Extension<crate::auth::ApiKeyAuthenticated>>,
+    Json(request): Json<DeviceMutationRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    let discovered = state
+        .device_registry
+        .discovered_device(&device_id)
+        .ok_or_else(|| ApiError::not_found(format!("unknown device '{device_id}'")))?;
+    if request.enabled && !discovered.startup_allowed {
+        return Err(ApiError::with_code(
+            format!(
+                "device '{device_id}' was excluded by startup selection and requires a restart"
+            ),
+            "DEVICE_STARTUP_EXCLUDED",
+            StatusCode::CONFLICT,
+        ));
+    }
+
+    // A non-authoritative runtime cannot touch live owners, but it must let an
+    // operator recover a persistently-disabled GPU for the next restart.
+    if !state.scheduled_work.v2_authoritative() && request.enabled {
+        let _mutation_guard = state.scheduler_mutation_fence.lock().await;
+        let already_enabled = state.device_registry.desired_enabled(&device_id);
+        if !already_enabled {
+            state
+                .device_registry
+                .set_desired_enabled(&device_id, true)
+                .map_err(|error| {
+                    ApiError::internal(format!("failed to persist device preference: {error:#}"))
+                })?;
+        }
+        let resources = state.resources.latest();
+        let mut snapshot = state.device_registry.snapshot(
+            &state.gpu_pool,
+            resources.as_ref(),
+            &state.job_registry,
+        );
+        annotate_restart_required(&state, &mut snapshot);
+        let device = snapshot
+            .devices
+            .into_iter()
+            .find(|device| device.id == device_id)
+            .ok_or_else(|| ApiError::internal("device disappeared during preference mutation"))?;
+        let status = if device.restart_required && !already_enabled {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::OK
+        };
+        return Ok((status, Json(device)).into_response());
+    }
+    if !state.scheduled_work.v2_authoritative() {
+        return Err(ApiError::with_code(
+            "disabling a live GPU requires an authoritative scheduler V2 runtime",
+            "DEVICE_LIFECYCLE_MODE_CONFLICT",
+            StatusCode::CONFLICT,
+        ));
+    }
+
+    let old_desired = state.device_registry.desired_enabled(&device_id);
+    let _mutation_guard = state.scheduler_mutation_fence.lock().await;
+    state
+        .device_registry
+        .set_desired_enabled(&device_id, request.enabled)
+        .map_err(|error| {
+            ApiError::internal(format!("failed to persist device preference: {error:#}"))
+        })?;
+
+    let mut asynchronous = false;
+    let mut started_epoch = None;
+    if request.enabled {
+        if !state.gpu_pool.workers.cancel_drain(&device_id) {
+            if state
+                .gpu_pool
+                .worker_snapshot()
+                .iter()
+                .any(|worker| crate::scheduler::worker_device_id(worker) == device_id)
+            {
+                // The old owner already committed to exit. Its exact Stopped
+                // reduction observes desired=true and creates the replacement.
+                asynchronous = true;
+            } else {
+                started_epoch =
+                    Some(state.gpu_pool.workers.start(&device_id).map_err(|error| {
+                        ApiError::with_code(
+                            format!("device '{device_id}' remains unavailable: {error}"),
+                            "NO_SCHEDULABLE_DEVICE",
+                            StatusCode::SERVICE_UNAVAILABLE,
+                        )
+                    })?);
+                asynchronous = true;
+            }
+        }
+    } else if let Some(worker) = state
+        .gpu_pool
+        .worker_snapshot()
+        .into_iter()
+        .find(|worker| crate::scheduler::worker_device_id(worker) == device_id)
+    {
+        let owner_epoch = worker.owner_epoch;
+        let busy = state
+            .gpu_pool
+            .workers
+            .request_disable(&device_id)
+            .map_err(ApiError::internal)?;
+        if busy {
+            asynchronous = true;
+        } else {
+            let pool = state.gpu_pool.clone();
+            let id = device_id.clone();
+            tokio::task::spawn_blocking(move || pool.workers.wait_and_reap(&id, owner_epoch))
+                .await
+                .map_err(|error| {
+                    ApiError::internal(format!("failed to join GPU owner thread: {error}"))
+                })?;
+        }
+    }
+
+    let resources = state.resources.latest();
+    let snapshot =
+        state
+            .device_registry
+            .snapshot(&state.gpu_pool, resources.as_ref(), &state.job_registry);
+    let device = snapshot
+        .devices
+        .into_iter()
+        .find(|device| device.id == device_id)
+        .ok_or_else(|| ApiError::internal("device disappeared during lifecycle mutation"))?;
+    if let Some(owner_epoch) = started_epoch {
+        match state
+            .gpu_pool
+            .workers
+            .announce_start(&device_id, owner_epoch)
+        {
+            crate::gpu_pool::StartAnnouncement::Ready => {
+                state
+                    .events
+                    .publish(mold_core::ServerEvent::DeviceStateChanged {
+                        device_id: device.id.clone(),
+                        desired_enabled: true,
+                        admin_state: DeviceAdminState::Enabled,
+                    });
+            }
+            crate::gpu_pool::StartAnnouncement::Failed(error) => {
+                tracing::error!(
+                    device_id,
+                    owner_epoch,
+                    %error,
+                    "GPU owner failed during asynchronous lifecycle start"
+                );
+            }
+            crate::gpu_pool::StartAnnouncement::Pending => {}
+        }
+    }
+    tracing::info!(
+        device_id,
+        old_desired_enabled = old_desired,
+        desired_enabled = request.enabled,
+        result = ?device.admin_state,
+        request_id = request_id.as_ref().map(|id| id.0.0.as_str()),
+        authenticated_key = authenticated
+            .as_ref()
+            .map(|identity| identity.0.identity.as_str()),
+        remote_addr = ?connect.map(|address| address.0),
+        "device lifecycle mutation"
+    );
+
+    let status = if asynchronous
+        || matches!(
+            device.admin_state,
+            DeviceAdminState::Draining | DeviceAdminState::Starting
+        ) {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(device)).into_response())
+}
+
+// ── /health ───────────────────────────────────────────────────────────────────
+
+#[utoipa::path(
+    get,
+    path = "/health",
+    tag = "server",
+    responses(
+        (status = 200, description = "Server is healthy"),
+    )
+)]
+async fn health() -> impl IntoResponse {
+    StatusCode::OK
+}
+
+// ── /api/queue ───────────────────────────────────────────────────────────────
+
+/// Snapshot of every job currently queued or running on the server. Clients
+/// (notably the web SPA) poll this to reconcile their local card list — any
+/// "running" card whose server id isn't here is a zombie left over from a
+/// dropped SSE stream and should be dead-lettered.
+#[utoipa::path(
+    get,
+    path = "/api/queue",
+    tag = "queue",
+    responses(
+        (status = 200, description = "Queue snapshot", body = crate::job_registry::QueueListing),
+    )
+)]
+async fn list_queue(State(state): State<AppState>) -> Json<crate::job_registry::QueueListing> {
+    let mut listing = state.job_registry.snapshot();
+    listing.plan = state.scheduled_work.latest_plan();
+    Json(listing)
+}
+
+/// Wrap any present JSON value (including `null`) in `Some`, so a field using
+/// this as its `deserialize_with` distinguishes *absent* (`None`) from an
+/// explicit `null` (`Some(None)`). Lets a `position`-only PATCH omit
+/// `target_gpu` without resetting the lane to Auto.
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+struct QueuePatchRequest {
+    /// Preferred GPU lane. Absent leaves the lane unchanged; `null` means Auto;
+    /// a number pins that ordinal. The double `Option` distinguishes absent
+    /// from an explicit `null` so a `position`-only reorder never clobbers it.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[schema(value_type = Option<usize>)]
+    target_gpu: Option<Option<usize>>,
+    /// Preferred stable device ID. Absent leaves the pin unchanged; `null`
+    /// means Auto. Stable IDs are the durable API and take the place of
+    /// ordinal pins for new clients.
+    #[serde(default, deserialize_with = "deserialize_some")]
+    #[schema(value_type = Option<String>)]
+    hard_pinned_device_id: Option<Option<String>>,
+    /// New 0-based index for the job among the queued jobs. Clamped into range
+    /// (a large value sends it to the back). Absent means no reorder.
+    #[serde(default)]
+    position: Option<usize>,
+}
+
+#[utoipa::path(
+    patch,
+    path = "/api/queue/{id}",
+    tag = "queue",
+    request_body = QueuePatchRequest,
+    responses(
+        (status = 200, description = "Updated queue entry", body = crate::job_registry::JobEntry),
+        (status = 404, description = "Queue job not found"),
+        (status = 409, description = "Queue job is already running"),
+        (status = 422, description = "Invalid GPU target"),
+    )
+)]
+async fn patch_queue_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<QueuePatchRequest>,
+) -> Result<Json<crate::job_registry::JobEntry>, ApiError> {
+    if let Some(Some(target)) = req.target_gpu {
+        let available = state
+            .gpu_pool
+            .workers
+            .iter()
+            .any(|w| w.gpu.ordinal == target);
+        if !available {
+            return Err(ApiError::validation(format!(
+                "gpu:{target} is not available in this server's worker pool"
+            )));
+        }
+    }
+    let stable_target_gpu = match req.hard_pinned_device_id.as_ref() {
+        Some(Some(id)) => {
+            let state_now = current_device_state(&state);
+            let device = state_now
+                .devices
+                .iter()
+                .find(|device| device.id == *id)
+                .ok_or_else(|| {
+                    ApiError::validation(format!("device {id} is not visible on this server"))
+                })?;
+            Some(Some(device.ordinal.ok_or_else(|| {
+                ApiError::validation(format!("device {id} has no schedulable worker ordinal"))
+            })?))
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
+    if let (Some(legacy), Some(stable)) = (req.target_gpu, stable_target_gpu) {
+        if legacy != stable {
+            return Err(ApiError::validation(
+                "target_gpu and hard_pinned_device_id resolve to different devices",
+            ));
+        }
+    }
+    let resolved_target_gpu = stable_target_gpu.or(req.target_gpu);
+
+    // A mutation response is also the scheduler acknowledgement: the final
+    // lease claim takes this same fence, so no plan built from the old lane or
+    // order can grant after this guard is acquired.
+    let _scheduler_mutation = state.scheduler_mutation_fence.lock().await;
+
+    // Both edits are independent and additive — apply whichever the request
+    // supplied. `target_gpu` only when the field was present (absent leaves the
+    // lane untouched); `position` only when a reorder was requested.
+    if let Some(target_gpu) = resolved_target_gpu {
+        state
+            .job_registry
+            .set_target_gpu(&id, target_gpu)
+            .map_err(|e| match e {
+                crate::job_registry::TargetGpuUpdateError::NotFound => {
+                    ApiError::queue_job_not_found(format!("queue job {id} not found"))
+                }
+                crate::job_registry::TargetGpuUpdateError::AlreadyRunning => {
+                    ApiError::queue_job_running(format!(
+                        "queue job {id} is already running; lane changes only apply to queued jobs"
+                    ))
+                }
+            })?;
+    }
+
+    if let Some(position) = req.position {
+        state
+            .job_registry
+            .reorder_queued(&id, position)
+            .map_err(|e| match e {
+                crate::job_registry::QueueReorderError::NotFound => {
+                    ApiError::queue_job_not_found(format!("queue job {id} not found"))
+                }
+                crate::job_registry::QueueReorderError::AlreadyRunning => {
+                    ApiError::queue_job_running(format!(
+                        "queue job {id} is already running; only queued jobs can be reordered"
+                    ))
+                }
+            })?;
+    }
+
+    let entry = state
+        .job_registry
+        .entry(&id)
+        .ok_or_else(|| ApiError::queue_job_not_found(format!("queue job {id} not found")))?;
+    Ok(Json(entry))
+}
+
+/// Cancel a still-queued singleton generation or an active server-owned batch
+/// by its public parent ID. Ordinary running jobs return 409 because CUDA work
+/// cannot be safely preempted. A batch cancellation instead closes parent
+/// authority immediately, removes queued siblings, lets running siblings
+/// drain privately, and forbids publication.
+#[utoipa::path(
+    delete,
+    path = "/api/queue/{id}",
+    tag = "queue",
+    params(("id" = String, Path, description = "Queue job id")),
+    responses(
+        (status = 204, description = "Queued job cancelled"),
+        (status = 404, description = "Queue job not found"),
+        (status = 409, description = "Queue job is already running"),
+    )
+)]
+async fn cancel_queue_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let _scheduler_mutation = state.scheduler_mutation_fence.lock().await;
+    state.job_registry.cancel_queued(&id).map_err(|e| match e {
+        crate::job_registry::QueuedJobCancelError::NotFound => {
+            ApiError::queue_job_not_found(format!("queue job {id} not found"))
+        }
+        crate::job_registry::QueuedJobCancelError::AlreadyRunning => ApiError::queue_job_running(
+            format!("queue job {id} is already running; only queued jobs can be cancelled"),
+        ),
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Response of `POST /api/queue/pause` and `POST /api/queue/resume` — the
+/// resulting pause state (`true` after pause, `false` after resume).
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct QueuePauseResponse {
+    paused: bool,
+}
+
+/// Response of `DELETE /api/queue` — how many queued jobs were cancelled.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct QueueCancelAllResponse {
+    cancelled: usize,
+}
+
+/// Pause dispatch of new generation jobs. The job currently running on a
+/// worker finishes; only the *next* job is held. Idempotent — repeat pauses
+/// return `{"paused": true}` without re-emitting the `queue_paused` event.
+#[utoipa::path(
+    post,
+    path = "/api/queue/pause",
+    tag = "queue",
+    responses(
+        (status = 200, description = "Queue dispatch paused", body = QueuePauseResponse),
+    )
+)]
+async fn pause_queue(State(state): State<AppState>) -> Result<Json<QueuePauseResponse>, ApiError> {
+    let v2_authoritative = state.scheduled_work.v2_authoritative();
+    let changed = if v2_authoritative {
+        state
+            .scheduled_work
+            .set_queue_paused(true)
+            .await
+            .map_err(ApiError::internal)?
+    } else {
+        let _scheduler_mutation = state.scheduler_mutation_fence.lock().await;
+        state.queue_pause.pause()
+    };
+    if changed && !v2_authoritative {
+        state.events.publish(mold_core::ServerEvent::QueuePaused);
+    }
+    Ok(Json(QueuePauseResponse { paused: true }))
+}
+
+/// Resume dispatch of new generation jobs. Idempotent — repeat resumes return
+/// `{"paused": false}` without re-emitting the `queue_resumed` event.
+#[utoipa::path(
+    post,
+    path = "/api/queue/resume",
+    tag = "queue",
+    responses(
+        (status = 200, description = "Queue dispatch resumed", body = QueuePauseResponse),
+    )
+)]
+async fn resume_queue(State(state): State<AppState>) -> Result<Json<QueuePauseResponse>, ApiError> {
+    let v2_authoritative = state.scheduled_work.v2_authoritative();
+    let changed = if v2_authoritative {
+        state
+            .scheduled_work
+            .set_queue_paused(false)
+            .await
+            .map_err(ApiError::internal)?
+    } else {
+        let _scheduler_mutation = state.scheduler_mutation_fence.lock().await;
+        state.queue_pause.resume()
+    };
+    if changed && !v2_authoritative {
+        state.events.publish(mold_core::ServerEvent::QueueResumed);
+    }
+    Ok(Json(QueuePauseResponse { paused: false }))
+}
+
+/// Cancel every still-queued generation job and close every active
+/// server-owned batch authority. Ordinary running jobs are left untouched;
+/// running batch children drain privately and cannot publish. The returned
+/// count remains the number of queued rows removed, preserving the established
+/// queue API contract.
+#[utoipa::path(
+    delete,
+    path = "/api/queue",
+    tag = "queue",
+    responses(
+        (status = 200, description = "Queued jobs cancelled", body = QueueCancelAllResponse),
+    )
+)]
+async fn cancel_all_queue(State(state): State<AppState>) -> Json<QueueCancelAllResponse> {
+    let _scheduler_mutation = state.scheduler_mutation_fence.lock().await;
+    let cancelled = state.job_registry.cancel_all_queued();
+    Json(QueueCancelAllResponse { cancelled })
+}
+
+// ── /api/history ─────────────────────────────────────────────────────────────
+
+/// Default number of history rows returned when `limit` is omitted.
+const HISTORY_DEFAULT_LIMIT: usize = 50;
+/// Hard cap on `limit` — matches the legacy 500-entry history bound.
+const HISTORY_MAX_LIMIT: usize = 500;
+
+/// 503 error code when the metadata DB is disabled (`MOLD_DB_DISABLE=1`).
+const HISTORY_UNAVAILABLE: &str = "HISTORY_UNAVAILABLE";
+
+fn history_db(state: &AppState) -> Result<&mold_db::MetadataDb, ApiError> {
+    state.metadata_db.as_ref().as_ref().ok_or_else(|| {
+        ApiError::with_code(
+            "prompt history is unavailable because the metadata DB is disabled",
+            HISTORY_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryListQuery {
+    /// Case-insensitive substring filter over the prompt text.
+    query: Option<String>,
+    /// Max rows to return (default 50, capped at 500).
+    limit: Option<usize>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/history",
+    tag = "server",
+    params(
+        ("query" = Option<String>, Query, description = "Substring filter over prompt text (case-insensitive)"),
+        ("limit" = Option<usize>, Query, description = "Max rows to return (default 50, max 500)"),
+    ),
+    responses(
+        (status = 200, description = "Prompt history, newest first", body = mold_core::HistoryListing),
+        (status = 503, description = "Metadata DB disabled"),
+    )
+)]
+async fn list_history(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<HistoryListQuery>,
+) -> Result<Json<mold_core::HistoryListing>, ApiError> {
+    let db = history_db(&state)?;
+    let limit = params
+        .limit
+        .unwrap_or(HISTORY_DEFAULT_LIMIT)
+        .min(HISTORY_MAX_LIMIT);
+    let history = mold_db::PromptHistory::new(db);
+    let rows = match params
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    {
+        Some(query) => history.search(query, limit),
+        None => history.recent(limit),
+    }
+    .map_err(|e| ApiError::internal(format!("failed to read prompt history: {e:#}")))?;
+    let entries = rows
+        .into_iter()
+        .map(|e| mold_core::HistoryEntry {
+            prompt: e.prompt,
+            model: e.model,
+            used_at: e.created_at_ms,
+        })
+        .collect();
+    Ok(Json(mold_core::HistoryListing { entries }))
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryDeleteQuery {
+    /// When present, trim to the most recent N entries instead of clearing.
+    keep: Option<usize>,
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/history",
+    tag = "server",
+    params(
+        ("keep" = Option<usize>, Query, description = "Keep only the most recent N entries instead of clearing everything"),
+    ),
+    responses(
+        (status = 204, description = "Prompt history cleared (or trimmed)"),
+        (status = 503, description = "Metadata DB disabled"),
+    )
+)]
+async fn delete_history(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<HistoryDeleteQuery>,
+) -> Result<StatusCode, ApiError> {
+    let db = history_db(&state)?;
+    let history = mold_db::PromptHistory::new(db);
+    match params.keep {
+        Some(keep) => history.trim_to(keep),
+        None => history.clear(),
+    }
+    .map_err(|e| ApiError::internal(format!("failed to clear prompt history: {e:#}")))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── /api/discovery/peers + /api/capabilities ─────────────────────────────────
+
+/// Return the current DNS-SD cache. The serving instance is omitted by stable
+/// UUID so the browser is only offered other machines it can connect to.
+#[utoipa::path(
+    get,
+    path = "/api/discovery/peers",
+    tag = "server",
+    responses(
+        (status = 200, description = "Mold servers visible on the serving host's LAN", body = Vec<mold_core::DiscoveryPeer>),
+        (status = 503, description = "DNS-SD browsing is unavailable or disabled"),
+    )
+)]
+async fn discovery_peers(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<mold_core::DiscoveryPeer>>, ApiError> {
+    if !state.discovery.can_browse() {
+        return Err(ApiError::with_code(
+            "LAN discovery is unavailable on this server",
+            "DISCOVERY_UNAVAILABLE",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ));
+    }
+    let own_instance_id = state.instance_id.as_str();
+    let peers = state
+        .discovery
+        .peers
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .filter(|peer| {
+            !peer.is_this_machine && peer.instance_id.as_deref() != Some(own_instance_id)
+        })
+        .cloned()
+        .collect();
+    Ok(Json(peers))
+}
+
+/// Report the feature toggles a client needs to render correctly (hide the
+/// delete button when delete isn't allowed, etc.). Authentication follows the
+/// rest of `/api/*` when an API key is configured.
+async fn server_capabilities(State(state): State<AppState>) -> Json<mold_core::ServerCapabilities> {
+    let catalog_available = std::env::var("MOLD_CATALOG_DISABLE")
+        .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
+    let config = state.config.read().await;
+    let expand_settings = config.expand.clone().with_env_overrides();
+    let expand_model_present =
+        expand_settings.is_local() && config.manifest_model_is_downloaded(&expand_settings.model);
+    let expand = expand_capabilities(&expand_settings, expand_model_present);
+
+    let server_batch =
+        state.scheduled_work.v2_authoritative() && !state.is_output_disabled(&config);
+    Json(mold_core::ServerCapabilities {
+        gallery: mold_core::GalleryCapabilities { can_delete: true },
+        catalog: mold_core::CatalogCapabilities {
+            available: catalog_available,
+            families: mold_catalog::families::ALL_FAMILIES
+                .iter()
+                .map(|f| f.as_str().to_string())
+                .collect::<Vec<_>>(),
+            sort: mold_catalog::live::CatalogSort::WIRE_VALUES
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        },
+        discovery: mold_core::DiscoveryCapabilities {
+            can_browse: state.discovery.can_browse(),
+        },
+        events: mold_core::EventsCapabilities { available: true },
+        queue: mold_core::QueueCapabilities {
+            can_pause: true,
+            can_cancel_all: true,
+            can_reorder: true,
+            stable_device_pins: true,
+            cooperative_cancellation: false,
+            server_batch,
+            server_batch_max_outputs: server_batch
+                .then_some(crate::batch_runtime::MAX_LIVE_SERVER_BATCH_OUTPUTS),
+        },
+        devices: device_capabilities(&state.scheduled_work),
+        dispatch: dispatch_capabilities(&state.scheduled_work),
+        expand: Some(expand),
+    })
+}
+
+fn device_capabilities(
+    handle: &crate::scheduler::ScheduledWorkHandle,
+) -> mold_core::DeviceCapabilities {
+    let v2_authoritative = handle.v2_authoritative();
+    mold_core::DeviceCapabilities {
+        available: true,
+        lifecycle: v2_authoritative,
+        restart_enable: !v2_authoritative,
+        stable_pins: true,
+        planned_lanes: v2_authoritative,
+        learned_eta: v2_authoritative,
+    }
+}
+
+fn dispatch_capabilities(
+    handle: &crate::scheduler::ScheduledWorkHandle,
+) -> mold_core::DispatchCapabilities {
+    mold_core::DispatchCapabilities {
+        modes: ["legacy", "observe", "v2"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        active_mode: Some(handle.dispatch_mode().as_str().to_string()),
+        v2_authoritative: handle.v2_authoritative(),
+        observes_v2_decisions: handle.observes_v2_decisions(),
+        request_placement_preview: handle.v2_authoritative()
+            && handle.placement_preview_available(),
+    }
+}
+
+/// Derive the wire capability without constructing an expander or probing an
+/// external API. `model_present` is supplied by the caller so the feature and
+/// backend permutations remain pure and directly testable.
+fn expand_capabilities(
+    settings: &mold_core::expand::ExpandSettings,
+    model_present: bool,
+) -> mold_core::ExpandCapabilities {
+    if settings.is_local() {
+        mold_core::ExpandCapabilities {
+            configured: cfg!(feature = "expand"),
+            model_present: Some(model_present),
+            backend: mold_core::ExpandBackend::Local,
+        }
+    } else {
+        mold_core::ExpandCapabilities {
+            configured: !settings.backend.trim().is_empty(),
+            model_present: None,
+            backend: mold_core::ExpandBackend::Api,
+        }
+    }
+}
+
+// ── /api/capabilities/chain-limits ───────────────────────────────────────────
+
+#[utoipa::path(
+    get,
+    path = "/api/capabilities/chain-limits",
+    tag = "server",
+    params(
+        ("model" = String, Query, description = "Model name (e.g. ltx-2-19b-distilled:fp8)")
+    ),
+    responses(
+        (status = 200, description = "Chain limits for the requested model",
+         body = crate::chain_limits::ChainLimits),
+        (status = 400, description = "Missing required 'model' query parameter"),
+        (status = 404, description = "Unknown or unsupported model"),
+    )
+)]
+async fn capabilities_chain_limits(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let raw_model = match params.get("model") {
+        Some(m) => m.clone(),
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "missing required 'model' query parameter\n",
+            )
+                .into_response();
+        }
+    };
+
+    let resolved = mold_core::manifest::resolve_model_name(&raw_model);
+    let (family, quant, supports_audio, default_frames) =
+        if let Some(manifest) = mold_core::manifest::find_manifest(&resolved) {
+            let quant = resolved
+                .split_once(':')
+                .map(|(_, tag)| tag.to_string())
+                .unwrap_or_default();
+            let family = manifest.family.clone();
+            let supports_audio = crate::chain_limits::family_supports_audio(&family);
+            let default_frames = state
+                .config
+                .read()
+                .await
+                .resolved_model_config(&resolved)
+                .effective_frames();
+            (family, quant, supports_audio, default_frames)
+        } else {
+            // Installed live-catalog models retain opaque `cv:` / `hf:` ids and
+            // therefore cannot be found in the built-in manifest. Resolve them
+            // through the same installed-sidecar inventory as `/api/models`;
+            // config lookup alone deliberately does not synthesize catalog
+            // metadata and would incorrectly return 404 for runnable installs.
+            let Some(entry) = model_manager::list_models(&state)
+                .await
+                .into_iter()
+                .find(|entry| entry.downloaded && entry.info.name == raw_model)
+            else {
+                return (StatusCode::NOT_FOUND, "unknown model\n").into_response();
+            };
+            let family = entry.info.family;
+            let supports_audio = entry
+                .supports_audio
+                .unwrap_or_else(|| crate::chain_limits::family_supports_audio(&family));
+            (
+                family,
+                String::new(),
+                supports_audio,
+                entry.defaults.default_frames,
+            )
+        };
+
+    if crate::chain_limits::family_cap(&family).is_none() {
+        return (StatusCode::NOT_FOUND, "model is not chain-capable\n").into_response();
+    }
+
+    // TODO(sub-project D): pass live free VRAM from AppState.
+    let mut limits =
+        crate::chain_limits::compute_limits(&raw_model, &family, &quant, 0, default_frames);
+    limits.supports_audio = supports_audio;
+    Json(limits).into_response()
+}
+
+// ── /api/shutdown ─────────────────────────────────────────────────────────────
+
+/// Trigger graceful server shutdown.
+///
+/// When API key auth is enabled, the auth middleware protects this endpoint.
+/// When auth is disabled, only requests from loopback addresses (127.0.0.1, ::1)
+/// are accepted to prevent remote shutdown.
+#[utoipa::path(
+    post,
+    path = "/api/shutdown",
+    tag = "server",
+    responses(
+        (status = 200, description = "Shutdown initiated"),
+        (status = 403, description = "Forbidden — remote shutdown requires API key auth"),
+    )
+)]
+async fn shutdown_server(State(state): State<AppState>, request: Request) -> impl IntoResponse {
+    // When auth is disabled (no AuthState extension or AuthState is None),
+    // restrict shutdown to loopback addresses only.
+    let auth_enabled = request
+        .extensions()
+        .get::<crate::auth::AuthState>()
+        .is_some_and(|s| s.is_some());
+
+    if !auth_enabled {
+        let is_loopback = request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip().is_loopback())
+            .unwrap_or(false);
+        if !is_loopback {
+            return (
+                StatusCode::FORBIDDEN,
+                "shutdown requires API key auth or localhost access\n",
+            );
+        }
+    }
+
+    tracing::info!("shutdown requested via API");
+    if let Some(tx) = state.shutdown_tx.lock().await.take() {
+        let _ = tx.send(());
+    }
+    (StatusCode::OK, "shutdown initiated\n")
+}
+
+// ── /api/gallery ──────────────────────────────────────────────────────────────
+
+const GALLERY_IMPORT_CONTENT_TYPE: &str = "application/vnd.mold.gallery-import";
+const GALLERY_IMPORT_HEADER_BYTES: usize = 12;
+const MAX_GALLERY_IMPORT_METADATA_BYTES: usize = 1024 * 1024;
+const MAX_GALLERY_IMPORT_FILE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+struct GalleryImportResponse {
+    filename: String,
+}
+
+fn invalid_gallery_import(message: impl Into<String>) -> ApiError {
+    ApiError::with_code(
+        message,
+        "INVALID_GALLERY_IMPORT",
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+}
+
+fn gallery_import_too_large(message: impl Into<String>) -> ApiError {
+    ApiError::with_code(
+        message,
+        "GALLERY_IMPORT_TOO_LARGE",
+        StatusCode::PAYLOAD_TOO_LARGE,
+    )
+}
+
+fn validate_gallery_filename(filename: &str) -> Result<(), ApiError> {
+    let path = std::path::Path::new(filename);
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || path.components().count() != 1
+        || !matches!(
+            path.components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return Err(ApiError::validation(
+            "gallery filename must be one normal path component",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GalleryImportDescriptor {
+    metadata: mold_core::OutputMetadata,
+    metadata_synthetic: bool,
+}
+
+struct ParsedGalleryImport {
+    descriptor: GalleryImportDescriptor,
+    file_len: u64,
+    pending_file_bytes: axum::body::Bytes,
+    stream: axum::body::BodyDataStream,
+}
+
+async fn parse_gallery_import_prefix(
+    output_dir: &std::path::Path,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<ParsedGalleryImport, ApiError> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim);
+    if content_type != Some(GALLERY_IMPORT_CONTENT_TYPE) {
+        return Err(ApiError::with_code(
+            format!("gallery imports require Content-Type {GALLERY_IMPORT_CONTENT_TYPE}"),
+            "UNSUPPORTED_GALLERY_IMPORT",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ));
+    }
+    let maximum_body = MAX_GALLERY_IMPORT_FILE_BYTES
+        .saturating_add(MAX_GALLERY_IMPORT_METADATA_BYTES as u64)
+        .saturating_add(GALLERY_IMPORT_HEADER_BYTES as u64);
+    if headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|length| length > maximum_body)
+    {
+        return Err(gallery_import_too_large(format!(
+            "gallery import body exceeds {maximum_body} bytes"
+        )));
+    }
+
+    let mut stream = body.into_data_stream();
+    let mut prefix = Vec::with_capacity(GALLERY_IMPORT_HEADER_BYTES);
+    let mut metadata_len: Option<usize> = None;
+    let mut file_len: Option<u64> = None;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|error| invalid_gallery_import(format!("import body failed: {error}")))?;
+        let mut offset = 0;
+        if prefix.len() < GALLERY_IMPORT_HEADER_BYTES {
+            let take = (GALLERY_IMPORT_HEADER_BYTES - prefix.len()).min(chunk.len());
+            prefix.extend_from_slice(&chunk[..take]);
+            offset += take;
+            if prefix.len() == GALLERY_IMPORT_HEADER_BYTES {
+                let declared_metadata =
+                    u32::from_be_bytes(prefix[..4].try_into().expect("four-byte prefix")) as usize;
+                if declared_metadata == 0 {
+                    return Err(invalid_gallery_import(
+                        "gallery import descriptor cannot be empty",
+                    ));
+                }
+                if declared_metadata > MAX_GALLERY_IMPORT_METADATA_BYTES {
+                    return Err(gallery_import_too_large(format!(
+                        "gallery import metadata exceeds {MAX_GALLERY_IMPORT_METADATA_BYTES} bytes"
+                    )));
+                }
+                let declared_file =
+                    u64::from_be_bytes(prefix[4..].try_into().expect("eight-byte prefix"));
+                if declared_file == 0 {
+                    return Err(invalid_gallery_import(
+                        "gallery import file payload cannot be empty",
+                    ));
+                }
+                if declared_file > MAX_GALLERY_IMPORT_FILE_BYTES {
+                    return Err(gallery_import_too_large(format!(
+                        "gallery import file exceeds {MAX_GALLERY_IMPORT_FILE_BYTES} bytes"
+                    )));
+                }
+                metadata_len = Some(declared_metadata);
+                file_len = Some(declared_file);
+                prefix.reserve(declared_metadata);
+                let dir = output_dir.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    crate::batch_transaction::preflight_disk_space(&dir, declared_file)
+                })
+                .await
+                .map_err(|error| {
+                    ApiError::internal(format!("gallery import preflight task failed: {error}"))
+                })?
+                .map_err(|error| {
+                    ApiError::with_code(
+                        format!("gallery import disk preflight failed: {error:#}"),
+                        "GALLERY_IMPORT_DISK_FULL",
+                        StatusCode::INSUFFICIENT_STORAGE,
+                    )
+                })?;
+            }
+        }
+        if let Some(declared_metadata) = metadata_len {
+            let descriptor_end = GALLERY_IMPORT_HEADER_BYTES + declared_metadata;
+            if prefix.len() < descriptor_end {
+                let take = (descriptor_end - prefix.len()).min(chunk.len() - offset);
+                prefix.extend_from_slice(&chunk[offset..offset + take]);
+                offset += take;
+            }
+            if prefix.len() == descriptor_end {
+                let descriptor = serde_json::from_slice(&prefix[GALLERY_IMPORT_HEADER_BYTES..])
+                    .map_err(|error| {
+                        invalid_gallery_import(format!(
+                            "invalid gallery import descriptor: {error}"
+                        ))
+                    })?;
+                return Ok(ParsedGalleryImport {
+                    descriptor,
+                    file_len: file_len.expect("file length parsed with metadata length"),
+                    pending_file_bytes: chunk.slice(offset..),
+                    stream,
+                });
+            }
+        }
+    }
+    Err(invalid_gallery_import(
+        "gallery import ended before its descriptor was complete",
+    ))
+}
+
+async fn stream_gallery_import_file(
+    transaction: &crate::batch_transaction::BatchTransaction,
+    mut parsed: ParsedGalleryImport,
+) -> Result<(GalleryImportDescriptor, u64), ApiError> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let staged_path = transaction.staging_path(0).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to resolve gallery import staging: {error:#}"
+        ))
+    })?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged_path)
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "failed to create gallery import staging file: {error}"
+            ))
+        })?;
+    let mut written = parsed.pending_file_bytes.len() as u64;
+    if written > parsed.file_len {
+        return Err(invalid_gallery_import(
+            "gallery import contains bytes after its declared file payload",
+        ));
+    }
+    file.write_all(&parsed.pending_file_bytes)
+        .await
+        .map_err(|error| ApiError::internal(format!("failed to stage gallery import: {error}")))?;
+    while let Some(chunk) = parsed.stream.next().await {
+        let chunk = chunk
+            .map_err(|error| invalid_gallery_import(format!("import body failed: {error}")))?;
+        let next = written.saturating_add(chunk.len() as u64);
+        if next > parsed.file_len {
+            return Err(invalid_gallery_import(
+                "gallery import contains bytes after its declared file payload",
+            ));
+        }
+        file.write_all(&chunk).await.map_err(|error| {
+            ApiError::internal(format!("failed to stage gallery import: {error}"))
+        })?;
+        written = next;
+    }
+    if written != parsed.file_len {
+        return Err(invalid_gallery_import(format!(
+            "gallery import file ended at {written} bytes; expected {}",
+            parsed.file_len
+        )));
+    }
+    file.flush().await.map_err(|error| {
+        ApiError::internal(format!(
+            "failed to flush gallery import staging file: {error}"
+        ))
+    })?;
+    file.sync_all().await.map_err(|error| {
+        ApiError::internal(format!(
+            "failed to fsync gallery import staging file: {error}"
+        ))
+    })?;
+    Ok((parsed.descriptor, parsed.file_len))
+}
+
+fn files_match(left: &std::path::Path, right: &std::path::Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    if std::fs::metadata(left)?.len() != std::fs::metadata(right)?.len() {
+        return Ok(false);
+    }
+    let mut left = std::io::BufReader::new(std::fs::File::open(left)?);
+    let mut right = std::io::BufReader::new(std::fs::File::open(right)?);
+    let mut left_buf = [0_u8; 64 * 1024];
+    let mut right_buf = [0_u8; 64 * 1024];
+    loop {
+        let left_read = left.read(&mut left_buf)?;
+        let right_read = right.read(&mut right_buf)?;
+        if left_read != right_read || left_buf[..left_read] != right_buf[..right_read] {
+            return Ok(false);
+        }
+        if left_read == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// Stream an already-encoded image/video into the server-owned gallery.
+///
+/// The fixed binary envelope is `u32 metadata_len`, `u64 file_len`, metadata
+/// JSON, then exactly `file_len` bytes. It lets native mirroring preserve
+/// metadata and cross-host filename identity without buffering large videos
+/// in the server. Authentication is the ordinary API-key middleware; media
+/// reads remain on the existing short-lived ticket endpoint.
+#[utoipa::path(
+    put,
+    path = "/api/gallery/import/{filename}",
+    tag = "gallery",
+    params(("filename" = String, Path, description = "Preferred gallery basename")),
+    responses(
+        (status = 200, description = "An identical existing file was retained", body = GalleryImportResponse),
+        (status = 201, description = "Imported through journaled atomic no-replace publication", body = GalleryImportResponse),
+        (status = 409, description = "Identical bytes conflict with existing metadata"),
+        (status = 413, description = "Metadata or file exceeds the bounded import envelope"),
+        (status = 415, description = "Unsupported import content type"),
+        (status = 422, description = "Invalid filename, framing, metadata, or output format"),
+    )
+)]
+async fn import_gallery_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(filename): axum::extract::Path<String>,
+    body: Body,
+) -> Result<(StatusCode, Json<GalleryImportResponse>), ApiError> {
+    validate_gallery_filename(&filename)?;
+    let config = state.config.read().await;
+    if state.is_output_disabled(&config) {
+        return Err(ApiError::not_found("image output is disabled"));
+    }
+    let output_dir = config.effective_output_dir();
+    drop(config);
+    let format = mold_db::metadata_io::format_from_path(std::path::Path::new(&filename))
+        .ok_or_else(|| {
+            invalid_gallery_import("gallery import must be PNG, JPEG, WebP, GIF, APNG, or MP4")
+        })?;
+    let parsed_import = parse_gallery_import_prefix(&output_dir, &headers, body).await?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let descriptor = parsed_import.descriptor.clone();
+    let mut record = mold_db::GenerationRecord::from_save(
+        &output_dir,
+        &filename,
+        format,
+        descriptor.metadata.clone(),
+        mold_db::RecordSource::Backfill,
+        i64::try_from(timestamp.saturating_mul(1000)).unwrap_or(i64::MAX),
+    );
+    record.metadata_synthetic = descriptor.metadata_synthetic;
+    let parent_id = format!("gallery-import-{}", uuid::Uuid::new_v4());
+    let begin_dir = output_dir.clone();
+    let requested_filename = filename.clone();
+    let mut transaction = tokio::task::spawn_blocking(move || {
+        crate::batch_transaction::BatchTransaction::begin(
+            &begin_dir,
+            &parent_id,
+            0,
+            serde_json::json!({
+                "kind": "gallery_import",
+                "requested_filename": requested_filename,
+            }),
+            vec![record],
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("gallery import begin task failed: {error}")))?
+    .map_err(|error| {
+        ApiError::internal(format!("failed to begin atomic gallery import: {error:#}"))
+    })?;
+
+    let (descriptor, declared_file_len) =
+        match stream_gallery_import_file(&transaction, parsed_import).await {
+            Ok(import) => import,
+            Err(error) => {
+                let _ =
+                    tokio::task::spawn_blocking(move || transaction.rollback_unpublished()).await;
+                return Err(error);
+            }
+        };
+    let staged_path = transaction.staging_path(0).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to resolve gallery import staging: {error:#}"
+        ))
+    })?;
+    let descriptor_for_validation = descriptor.clone();
+    let validation = tokio::task::spawn_blocking(move || {
+        let valid =
+            mold_db::metadata_io::is_valid_gallery_file(&staged_path, format, declared_file_len);
+        let embedded = mold_db::metadata_io::read_embedded(&staged_path, format);
+        let embedded_matches = embedded
+            .as_ref()
+            .is_none_or(|embedded| embedded == &descriptor_for_validation.metadata);
+        (valid, embedded_matches, embedded.is_some())
+    })
+    .await
+    .map_err(|error| {
+        ApiError::internal(format!(
+            "gallery import metadata validation task failed: {error}"
+        ))
+    })?;
+    if !validation.0 {
+        let _ = tokio::task::spawn_blocking(move || transaction.rollback_unpublished()).await;
+        return Err(ApiError::with_code(
+            "gallery import payload is not a valid gallery media file",
+            "INVALID_GALLERY_MEDIA",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ));
+    }
+    if !validation.1 || (descriptor.metadata_synthetic && validation.2) {
+        let _ = tokio::task::spawn_blocking(move || transaction.rollback_unpublished()).await;
+        return Err(ApiError::with_code(
+            "embedded gallery metadata conflicts with the immutable import descriptor or its synthetic flag",
+            "GALLERY_METADATA_CONFLICT",
+            StatusCode::CONFLICT,
+        ));
+    }
+    transaction = tokio::task::spawn_blocking(move || {
+        if let Err(error) = transaction
+            .seal_staged_file(0)
+            .and_then(|()| transaction.mark_prepared())
+        {
+            let cleanup = transaction.rollback_unpublished();
+            return Err(error.context(format!(
+                "rolling back failed with: {}",
+                cleanup
+                    .err()
+                    .map(|error| format!("{error:#}"))
+                    .unwrap_or_else(|| "clean rollback".to_string())
+            )));
+        }
+        Ok::<_, anyhow::Error>(transaction)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("gallery import seal task failed: {error}")))?
+    .map_err(|error| {
+        ApiError::internal(format!("failed to seal atomic gallery import: {error:#}"))
+    })?;
+
+    let gallery_writer = state.gallery_publication_gate.write().await;
+    let db = state.metadata_db.clone();
+    let events = state.events.clone();
+    let db_for_existing = db.clone();
+    let archive_for_existing = state.gallery_publication_gate.clone();
+    let filename_for_task = filename.clone();
+    let dir_for_task = output_dir.clone();
+    let staged_path = transaction.staging_path(0).map_err(|error| {
+        ApiError::internal(format!(
+            "failed to resolve gallery import staging: {error:#}"
+        ))
+    })?;
+    enum PreparedGalleryImport {
+        Existing(String),
+        Transaction {
+            transaction: Box<crate::batch_transaction::BatchTransaction>,
+            filename: String,
+        },
+    }
+    let prepared = tokio::task::spawn_blocking(move || {
+        let desired_path = dir_for_task.join(&filename_for_task);
+        let identical = if desired_path.is_file() {
+            match files_match(&desired_path, &staged_path) {
+                Ok(identical) => identical,
+                Err(error) => {
+                    let _ = transaction.rollback_unpublished();
+                    return Err(ApiError::internal(format!(
+                        "failed to compare existing gallery file: {error}"
+                    )));
+                }
+            }
+        } else {
+            false
+        };
+        let embedded = mold_db::metadata_io::read_embedded(&staged_path, format);
+        if !identical {
+            let filename = transaction.manifest().children[0].final_name.clone();
+            return Ok(PreparedGalleryImport::Transaction {
+                transaction: Box::new(transaction),
+                filename,
+            });
+        }
+
+        let recorded = match db_for_existing
+            .as_ref()
+            .as_ref()
+            .map(|db| db.get(&dir_for_task, &filename_for_task))
+            .transpose()
+        {
+            Ok(recorded) => recorded.flatten(),
+            Err(error) => {
+                let _ = transaction.rollback_unpublished();
+                return Err(ApiError::internal(format!(
+                    "failed to inspect existing gallery metadata: {error:#}"
+                )));
+            }
+        };
+        let recorded_missing = recorded.is_none();
+        let recorded_descriptor =
+            recorded.map(|record| (record.metadata, record.metadata_synthetic));
+        let archive_index = match archive_for_existing.committed_archive_index(&dir_for_task) {
+            Ok(index) => index,
+            Err(error) => {
+                let _ = transaction.rollback_unpublished();
+                return Err(ApiError::internal(format!(
+                    "failed to validate committed gallery metadata: {error:#}"
+                )));
+            }
+        };
+        let archived_descriptor = archive_index.get(&filename_for_task).map(|entry| {
+            (
+                entry.record().metadata.clone(),
+                entry.record().metadata_synthetic,
+            )
+        });
+        let can_backfill_missing_row = recorded_missing && embedded.is_some();
+        let embedded_descriptor = embedded.map(|metadata| (metadata, false));
+        let available_descriptors = [
+            embedded_descriptor.as_ref(),
+            archived_descriptor.as_ref(),
+            recorded_descriptor.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        if available_descriptors
+            .windows(2)
+            .any(|pair| pair[0] != pair[1])
+        {
+            let _ = transaction.rollback_unpublished();
+            return Err(ApiError::with_code(
+                "existing gallery metadata authorities disagree",
+                "GALLERY_METADATA_CONFLICT",
+                StatusCode::CONFLICT,
+            ));
+        }
+        let authoritative = embedded_descriptor
+            .as_ref()
+            .or(archived_descriptor.as_ref())
+            .or(recorded_descriptor.as_ref());
+        match authoritative {
+            Some((metadata, synthetic))
+                if metadata == &descriptor.metadata
+                    && synthetic == &descriptor.metadata_synthetic => {}
+            Some(_) => {
+                let _ = transaction.rollback_unpublished();
+                return Err(ApiError::with_code(
+                    "identical gallery bytes already exist with different metadata",
+                    "GALLERY_METADATA_CONFLICT",
+                    StatusCode::CONFLICT,
+                ));
+            }
+            None => {
+                let _ = transaction.rollback_unpublished();
+                return Err(ApiError::with_code(
+                    "identical gallery bytes exist but their metadata cannot be verified",
+                    "GALLERY_METADATA_CONFLICT",
+                    StatusCode::CONFLICT,
+                ));
+            }
+        }
+        let metadata = embedded_descriptor
+            .map(|(metadata, _)| metadata)
+            .or_else(|| recorded_descriptor.map(|(metadata, _)| metadata))
+            .unwrap_or_else(|| descriptor.metadata.clone());
+        if db_for_existing.as_ref().as_ref().is_some() && can_backfill_missing_row {
+            let image = db_for_existing.as_ref().as_ref().and_then(|db| {
+                mold_db::persist::record_saved_output_returning(
+                    db,
+                    &dir_for_task,
+                    &filename_for_task,
+                    &desired_path,
+                    &mold_db::persist::OutputRecordParams {
+                        format,
+                        metadata: &metadata,
+                        source: mold_db::RecordSource::Backfill,
+                        generation_time_ms: None,
+                        backend: None,
+                    },
+                )
+                .map(|record| Box::new(record.to_gallery_image()))
+            });
+            events.publish(mold_core::ServerEvent::GalleryAdded {
+                filename: filename_for_task.clone(),
+                image,
+            });
+        }
+        transaction.rollback_unpublished().map_err(|error| {
+            ApiError::internal(format!(
+                "failed to retire idempotent gallery import transaction: {error:#}"
+            ))
+        })?;
+        Ok::<_, ApiError>(PreparedGalleryImport::Existing(filename_for_task))
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("gallery import task failed: {error}")))??;
+    drop(gallery_writer);
+
+    let (saved_name, created) = match prepared {
+        PreparedGalleryImport::Existing(filename) => (filename, false),
+        PreparedGalleryImport::Transaction {
+            mut transaction,
+            filename,
+        } => {
+            if let Err(error) = transaction
+                .commit(&state.gallery_publication_gate, db.clone())
+                .await
+            {
+                let message = error.to_string();
+                if error.entered_committing() {
+                    tracing::error!(%message, "atomic gallery import commit is unresolved");
+                    drop(error);
+                    unreachable!("unresolved commit aborts the process");
+                }
+                return Err(ApiError::internal(format!(
+                    "atomic gallery import commit failed before publication: {message}"
+                )));
+            }
+            let image = db
+                .as_ref()
+                .as_ref()
+                .and_then(|db| db.get(&output_dir, &filename).ok().flatten())
+                .map(|record| Box::new(record.to_gallery_image()));
+            state.events.publish(mold_core::ServerEvent::GalleryAdded {
+                filename: filename.clone(),
+                image,
+            });
+            (filename, true)
+        }
+    };
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(GalleryImportResponse {
+            filename: saved_name,
+        }),
+    ))
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub(crate) struct GalleryMediaTokenRequest {
+    pub(crate) path: String,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub(crate) struct GalleryMediaTokenResponse {
+    pub(crate) token: Option<String>,
+    pub(crate) expires_at: Option<u64>,
+    pub(crate) auth_required: bool,
+}
+
+/// Issue a short-lived credential for a browser media element.
+///
+/// The endpoint itself always uses normal `X-Api-Key` authentication. The
+/// auth middleware records only an authenticated marker in request extensions;
+/// this handler signs with an independent random per-process secret. The
+/// resulting ticket can authenticate GET, HEAD, and Range requests to
+/// `/api/gallery/image/:filename` until `expires_at` without exposing the
+/// long-lived API key in the URL or making the URL an offline API-key verifier.
+#[utoipa::path(
+    post,
+    path = "/api/gallery/media-token",
+    tag = "server",
+    request_body = GalleryMediaTokenRequest,
+    responses(
+        (status = 200, description = "Short-lived gallery media ticket", body = GalleryMediaTokenResponse),
+        (status = 401, description = "API key authentication is required"),
+        (status = 422, description = "Requested path is not a gallery media path"),
+    )
+)]
+async fn create_gallery_media_token(
+    State(state): State<AppState>,
+    auth_state: Option<Extension<crate::auth::AuthState>>,
+    authenticated: Option<Extension<crate::auth::ApiKeyAuthenticated>>,
+    Json(request): Json<GalleryMediaTokenRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _gallery_reader = state.gallery_publication_gate.read().await;
+    if !crate::auth::is_gallery_image_path(&request.path) {
+        return Err(ApiError::validation(
+            "media token path must match /api/gallery/image/:filename",
+        ));
+    }
+
+    let key_set = auth_state.and_then(|Extension(state)| state);
+    let (token, expires_at, auth_required) = match key_set {
+        Some(key_set) => {
+            let _authenticated = authenticated.ok_or_else(|| {
+                ApiError::with_code(
+                    "API key authentication is required to issue a media token",
+                    "UNAUTHORIZED",
+                    StatusCode::UNAUTHORIZED,
+                )
+            })?;
+            let (token, expires_at) = key_set.issue_gallery_media_token(&request.path);
+            (Some(token), Some(expires_at), true)
+        }
+        // Headerless servers need no ticket. Returning an explicit response
+        // lets clients with a stale saved key use the ordinary direct URL.
+        None => (None, None, false),
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((
+        headers,
+        Json(GalleryMediaTokenResponse {
+            token,
+            expires_at,
+            auth_required,
+        }),
+    ))
+}
+
+/// List gallery images from the server's output directory.
+///
+/// Prefers the SQLite metadata DB when available so listings stay fast on
+/// large galleries (no per-request directory walk). Falls back to the
+/// filesystem scan when the DB is disabled, can't be opened, or — as a
+/// safety net — has no rows for this directory yet (e.g. the reconciliation
+/// background task has not finished on first startup).
+async fn list_gallery(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<mold_core::GalleryImage>>, ApiError> {
+    // Query-time DB recovery is serialized by the DB recovery lock. The
+    // shared gallery side excludes an atomic batch publication without
+    // needlessly serializing ordinary listings and media reads.
+    let _gallery_reader = state.gallery_publication_gate.read().await;
+    let config = state.config.read().await;
+    if state.is_output_disabled(&config) {
+        return Ok(Json(Vec::new()));
+    }
+    let output_dir = config.effective_output_dir();
+    drop(config);
+
+    if !output_dir.is_dir() {
+        return Ok(Json(Vec::new()));
+    }
+
+    if state.metadata_db.is_some() {
+        let db_arc = state.metadata_db.clone();
+        let dir = output_dir.clone();
+        let gallery_archive = state.gallery_publication_gate.clone();
+        let listed = tokio::task::spawn_blocking(move || {
+            let rows = db_arc
+                .as_ref()
+                .as_ref()
+                .map(|db| db.list(Some(&dir)))
+                .transpose()?;
+            let archive = gallery_archive.committed_archive_index(&dir)?;
+            Ok::<_, anyhow::Error>((rows, archive))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("gallery DB query failed: {e}")))?
+        .map_err(|e| ApiError::internal(format!("gallery DB query failed: {e:#}")))?;
+        if let (Some(rows), archive) = listed {
+            if !rows.is_empty() {
+                let images = archive.overlay_db_gallery(&rows);
+                return Ok(Json(images));
+            }
+        }
+    }
+
+    let gallery_archive = state.gallery_publication_gate.clone();
+    let images = tokio::task::spawn_blocking(move || {
+        let archive_index = gallery_archive.committed_archive_index(&output_dir)?;
+        Ok::<_, anyhow::Error>(scan_gallery_dir_with_archive(&output_dir, &archive_index))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("gallery scan failed: {e}")))?
+    .map_err(|e| ApiError::internal(format!("gallery archive validation failed: {e:#}")))?;
+
+    Ok(Json(images))
+}
+
+/// Serve a gallery file by filename.
+///
+/// Supports HTTP `Range` requests so `<video>` elements can scrub MP4
+/// outputs without downloading the whole clip up front. Partial responses
+/// stream straight from disk via `tokio_util::io::ReaderStream` — nothing
+/// buffers the full file in server RAM, which matters once a gallery
+/// contains multi-GB LTX-2 outputs. Non-range requests still return the
+/// whole file (streamed) with `Accept-Ranges: bytes` so the client knows
+/// it can seek on subsequent requests.
+async fn get_gallery_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(filename): axum::extract::Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    let _gallery_reader = state.gallery_publication_gate.read().await;
+    let config = state.config.read().await;
+    if state.is_output_disabled(&config) {
+        return Err(ApiError::not_found("image output is disabled"));
+    }
+    let output_dir = config.effective_output_dir();
+    drop(config);
+
+    // Sanitize: prevent directory traversal
+    let clean_name = std::path::Path::new(&filename)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    if clean_name.is_empty() || clean_name != filename {
+        return Err(ApiError::validation("invalid filename"));
+    }
+
+    let path = output_dir.join(&clean_name);
+    let content_type = content_type_for_filename(&clean_name);
+    serve_media_file(&path, &headers, content_type, "image not found").await
+}
+
+pub(crate) async fn serve_media_file(
+    path: &std::path::Path,
+    headers: &HeaderMap,
+    content_type: &'static str,
+    missing_message: &'static str,
+) -> Result<axum::response::Response, ApiError> {
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(meta) if meta.is_file() => meta,
+        _ => return Err(ApiError::not_found(missing_message)),
+    };
+    let total_len = meta.len();
+    let range_header = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|error| ApiError::internal(format!("failed to open media file: {error}")))?;
+
+    if let Some(raw) = range_header {
+        if let Some((start, end)) = parse_byte_range(raw, total_len) {
+            return serve_range(file, start, end, total_len, content_type).await;
+        }
+        return Ok(axum::response::Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+            .body(axum::body::Body::empty())
+            .unwrap());
+    }
+
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let body = axum::body::Body::from_stream(stream);
+    Ok(axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, total_len)
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .body(body)
+        .unwrap())
+}
+
+/// Parse a `Range: bytes=start-end` header into a concrete (start, end)
+/// byte range inclusive on both ends. Returns `None` for unsatisfiable or
+/// malformed ranges — the caller translates that into a 416 response.
+///
+/// Only the single-range form is supported (multipart ranges are vanishingly
+/// rare in practice and substantially more complex to implement correctly;
+/// browsers for `<video>` always send single ranges).
+fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
+    let spec = header.strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+
+    if total_len == 0 {
+        return None;
+    }
+
+    if start_s.is_empty() {
+        // Suffix range: `bytes=-N` means "the last N bytes".
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end: u64 = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        end_s.parse().ok()?
+    };
+    let end = end.min(total_len - 1);
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Emit a `206 Partial Content` response streaming `[start, end]` inclusive
+/// from the already-open file handle. `take(len)` bounds the reader so the
+/// body terminates exactly at `end + 1` instead of reading the tail.
+async fn serve_range(
+    mut file: tokio::fs::File,
+    start: u64,
+    end: u64,
+    total_len: u64,
+    content_type: &'static str,
+) -> Result<axum::response::Response, ApiError> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    file.seek(std::io::SeekFrom::Start(start))
+        .await
+        .map_err(|e| ApiError::internal(format!("seek failed: {e}")))?;
+    let len = end - start + 1;
+    let stream = tokio_util::io::ReaderStream::new(file.take(len));
+    let body = axum::body::Body::from_stream(stream);
+    Ok(axum::response::Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len)
+        .header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total_len}"),
+        )
+        // Gallery media may be authorized by a short-lived bearer ticket, so
+        // neither browsers nor intermediaries should retain partial responses.
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .body(body)
+        .unwrap())
+}
+
+/// Pick an HTTP Content-Type for a gallery filename. Covers every format
+/// `OutputFormat` can emit plus a safe default.
+fn content_type_for_filename(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".apng") {
+        "image/apng"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Delete a gallery image and its server-side thumbnail.
+///
+/// Destructive, but always enabled — pair with the `MOLD_API_KEY` middleware
+/// when the server is exposed beyond localhost.
+async fn delete_gallery_image(
+    State(state): State<AppState>,
+    axum::extract::Path(filename): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _gallery_writer = state.gallery_publication_gate.write().await;
+    let config = state.config.read().await;
+    if state.is_output_disabled(&config) {
+        return Err(ApiError::not_found("image output is disabled"));
+    }
+    let output_dir = config.effective_output_dir();
+    drop(config);
+
+    let clean_name = std::path::Path::new(&filename)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    if clean_name.is_empty() || clean_name != filename {
+        return Err(ApiError::validation("invalid filename"));
+    }
+
+    // File removal + DB delete are blocking syscalls / a synchronous SQLite
+    // call — run the whole batch on the blocking pool so a slow disk can't
+    // stall an async worker thread mid-generation.
+    let db = state.metadata_db.clone();
+    let archive = state.gallery_publication_gate.clone();
+    let name = clean_name.clone();
+    let dir = output_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let path = dir.join(&name);
+        let archive_disposition =
+            crate::batch_transaction::tombstone_committed_archive_filename(
+                &dir, &name, &archive,
+            )
+            .map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to retire committed gallery metadata before delete: {error:#}"
+                ))
+            })?;
+        if archive_disposition
+            == crate::batch_transaction::ArchiveDeleteDisposition::PreservedReplacement
+        {
+            return Err(ApiError::with_code(
+                "gallery file changed since publication; the replacement was preserved and quarantined",
+                "GALLERY_DELETE_IDENTITY_CHANGED",
+                StatusCode::CONFLICT,
+            ));
+        }
+        if path.is_file() {
+            std::fs::remove_file(&path)
+                .map_err(|e| ApiError::internal(format!("failed to delete image: {e}")))?;
+            crate::batch_transaction::sync_ordinary_gallery_directory(&dir).map_err(|error| {
+                ApiError::internal(format!(
+                    "failed to make gallery deletion durable: {error:#}"
+                ))
+            })?;
+        }
+        if archive_disposition
+            == crate::batch_transaction::ArchiveDeleteDisposition::NoArchive
+        {
+            archive.retire_committed_filename(&name);
+        }
+
+        // Also remove server-side thumbnail (both legacy no-suffix and current
+        // `.png`-suffixed cache layouts) and the animated preview sidecar so
+        // `/api/gallery/preview/:filename` doesn't keep serving the GIF after
+        // the source MP4 is gone.
+        let thumb_dir = server_thumbnail_dir();
+        let _ = std::fs::remove_file(thumb_dir.join(&name));
+        let _ = std::fs::remove_file(thumb_dir.join(format!("{name}.png")));
+        let _ = std::fs::remove_file(
+            server_preview_gif_dir().join(mold_core::media_paths::preview_gif_filename(&name)),
+        );
+
+        // Drop the matching metadata row if the DB is enabled. Errors here are
+        // logged — they don't roll back the disk delete since the file is the
+        // source of truth and reconciliation will re-sync on the next restart.
+        let projection_complete = if let Some(db) = db.as_ref().as_ref() {
+            match db.delete(&dir, &name) {
+                Ok(true) => true,
+                Ok(false) => {
+                    tracing::debug!("delete: no metadata row for {}", dir.join(&name).display());
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "metadata DB delete failed for {}: {e:#}",
+                        dir.join(&name).display()
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if projection_complete
+            && archive_disposition
+                == crate::batch_transaction::ArchiveDeleteDisposition::SafeToUnlink
+        {
+            archive
+                .acknowledge_retirement_projections(&dir, [name.clone()])
+                .map_err(|error| {
+                    ApiError::internal(format!(
+                        "failed to checkpoint gallery deletion projection: {error:#}"
+                    ))
+                })?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("gallery delete task failed: {e}")))??;
+
+    state
+        .events
+        .publish(mold_core::ServerEvent::GalleryRemoved {
+            filename: clean_name,
+        });
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Serve a thumbnail for a gallery image. Generated on-demand and cached
+/// at ~/.mold/cache/thumbnails/ on the server side.
+async fn get_gallery_thumbnail(
+    State(state): State<AppState>,
+    axum::extract::Path(filename): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let _gallery_reader = state.gallery_publication_gate.read().await;
+    let config = state.config.read().await;
+    if state.is_output_disabled(&config) {
+        return Err(ApiError::not_found("image output is disabled"));
+    }
+    let output_dir = config.effective_output_dir();
+    drop(config);
+
+    let clean_name = std::path::Path::new(&filename)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    if clean_name.is_empty() || clean_name != filename {
+        return Err(ApiError::validation("invalid filename"));
+    }
+
+    let source_path = output_dir.join(&clean_name);
+    if !source_path.is_file() {
+        return Err(ApiError::not_found(format!(
+            "image not found: {clean_name}"
+        )));
+    }
+
+    // Thumbnail cache path: always `.png` regardless of the source extension,
+    // so mp4 / gif / apng / webp / jpg all coexist cleanly in the same cache
+    // dir and `image.save()` doesn't pick the wrong format from the path.
+    let thumb_dir = server_thumbnail_dir();
+    let thumb_path = thumb_dir.join(format!("{clean_name}.png"));
+    let lower = clean_name.to_ascii_lowercase();
+    let is_video = lower.ends_with(".mp4");
+
+    if !thumb_path.is_file() {
+        // Generate thumbnail on-demand. Videos go through openh264 for a real
+        // first-frame extract; everything else decodes via the `image` crate.
+        // If either path fails, we fall back to serving the source bytes
+        // directly — browsers are more lenient about partial / checksum-
+        // mismatched images than either decoder, and the SPA would rather
+        // show something than a 500.
+        let source = source_path.clone();
+        let dest = thumb_path.clone();
+        let gen_result = tokio::task::spawn_blocking(move || {
+            if is_video {
+                generate_video_thumbnail(&source, &dest)
+            } else {
+                generate_server_thumbnail(&source, &dest)
+            }
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("thumbnail generation failed: {e}")))?;
+
+        if let Err(err) = gen_result {
+            tracing::warn!(
+                file = %clean_name,
+                error = %err,
+                "thumbnail decode failed; falling back to source bytes"
+            );
+            // For videos, the browser can't render the raw mp4 as an <img>
+            // either, so serving the source doesn't help — fall back to the
+            // SVG play-icon placeholder instead.
+            if is_video {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("image/svg+xml"),
+                );
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=300"),
+                );
+                return Ok((headers, VIDEO_PLACEHOLDER_SVG.as_bytes().to_vec()));
+            }
+            let raw = tokio::fs::read(&source_path)
+                .await
+                .map_err(|e| ApiError::internal(format!("failed to read source: {e}")))?;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(content_type_for_filename(&clean_name)),
+            );
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            );
+            return Ok((headers, raw));
+        }
+    }
+
+    let data = tokio::fs::read(&thumb_path)
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to read thumbnail: {e}")))?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+
+    Ok((headers, data))
+}
+
+const VIDEO_PLACEHOLDER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1e293b"/><stop offset="1" stop-color="#0f172a"/></linearGradient></defs><rect width="256" height="256" fill="url(#g)"/><circle cx="128" cy="128" r="52" fill="rgba(255,255,255,0.08)"/><polygon points="112,100 112,156 160,128" fill="rgba(226,232,240,0.85)"/></svg>"##;
+
+/// Serve a cached animated GIF preview for a gallery video output.
+///
+/// Looks up `<preview_dir>/<filename>.preview.gif` (default:
+/// `~/.mold/cache/previews/`). When present, streams the file back as
+/// `image/gif`; otherwise returns 404. This exists so the TUI's remote
+/// gallery detail pane can animate video entries the same way it animates
+/// local ones — previously it fell through to fetching the raw MP4 over
+/// `/api/gallery/image/:filename`, which `image::open` couldn't decode,
+/// leaving the panel on `Loading…` forever.
+async fn get_gallery_preview(
+    State(state): State<AppState>,
+    axum::extract::Path(filename): axum::extract::Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    let _gallery_reader = state.gallery_publication_gate.read().await;
+    let config = state.config.read().await;
+    if state.is_output_disabled(&config) {
+        return Err(ApiError::not_found("image output is disabled"));
+    }
+    let output_dir = config.effective_output_dir();
+    drop(config);
+
+    // Sanitize: prevent directory traversal — the filename must be a bare
+    // basename with no separators.
+    let clean_name = std::path::Path::new(&filename)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if clean_name.is_empty() || clean_name != filename {
+        return Err(ApiError::validation("invalid filename"));
+    }
+
+    // The preview cache lifecycle is tied to the underlying gallery file:
+    // if the MP4 has been deleted (via `DELETE /api/gallery/image/:filename`
+    // or an out-of-band `rm`), the sidecar may still be on disk but is
+    // orphaned and must not be served.
+    // Check the source file first and 404 before touching the cache so a
+    // stale `.preview.gif` never leaks deleted content.
+    let source_path = output_dir.join(&clean_name);
+    if !tokio::fs::metadata(&source_path)
+        .await
+        .map(|m| m.is_file())
+        .unwrap_or(false)
+    {
+        return Err(ApiError::not_found(format!(
+            "image not found: {clean_name}"
+        )));
+    }
+
+    let preview_path =
+        server_preview_gif_dir().join(mold_core::media_paths::preview_gif_filename(&clean_name));
+    let meta = match tokio::fs::metadata(&preview_path).await {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            return Err(ApiError::not_found(format!(
+                "preview not found: {clean_name}"
+            )));
+        }
+    };
+    let total_len = meta.len();
+
+    let file = tokio::fs::File::open(&preview_path)
+        .await
+        .map_err(|e| ApiError::internal(format!("failed to open preview: {e}")))?;
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let body = axum::body::Body::from_stream(stream);
+    Ok(axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/gif")
+        .header(header::CONTENT_LENGTH, total_len)
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(body)
+        .unwrap())
+}
+
+/// Server-side GIF preview cache directory. Mirrors the layout the TUI
+/// writes to (`crates/mold-tui/src/thumbnails.rs::preview_dir`) so a
+/// single preview.gif authored on either side is reachable via this
+/// endpoint.
+fn server_preview_gif_dir() -> std::path::PathBuf {
+    mold_core::Config::mold_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from(".mold"))
+        .join("cache")
+        .join("previews")
+}
+
+/// Server-side thumbnail cache directory.
+fn server_thumbnail_dir() -> std::path::PathBuf {
+    mold_core::Config::mold_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from(".mold"))
+        .join("cache")
+        .join("thumbnails")
+}
+
+/// Generate a 256x256 max thumbnail from source image. The result is always
+/// written as a PNG regardless of the source format, so callers should pass
+/// a `.png`-suffixed `dest` to keep the on-disk cache unambiguous.
+fn generate_server_thumbnail(
+    source: &std::path::Path,
+    dest: &std::path::Path,
+) -> anyhow::Result<()> {
+    let img = image::open(source)?;
+    let thumb = img.thumbnail(256, 256);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    thumb.save_with_format(dest, image::ImageFormat::Png)?;
+    Ok(())
+}
+
+/// Extract the first frame of an MP4 as a PNG thumbnail and downscale to
+/// 256px max via the `image` crate. Uses the openh264 pipeline that
+/// `mold_inference::ltx2::media` already ships for video probes.
+///
+/// The full-frame PNG is written to a sibling temp path first, then decoded
+/// and resized — this keeps `mold_inference`'s existing helper surface stable
+/// while still producing a compact thumbnail.
+fn generate_video_thumbnail(
+    source: &std::path::Path,
+    dest: &std::path::Path,
+) -> anyhow::Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Decode the first frame to a temporary full-resolution PNG, then
+    // thumbnail-resize via the `image` crate. We stage through a temp file
+    // rather than through memory to reuse `extract_thumbnail`'s existing
+    // I/O-based API.
+    let tmp = dest.with_extension("firstframe.png");
+    mold_inference::ltx2::media::extract_thumbnail(source, &tmp)?;
+    let decode_result = (|| -> anyhow::Result<()> {
+        let img = image::open(&tmp)?;
+        let thumb = img.thumbnail(256, 256);
+        thumb.save_with_format(dest, image::ImageFormat::Png)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    decode_result
+}
+
+/// Pre-generate thumbnails for all gallery images on server startup.
+fn warm_gallery_thumbnails(
+    output_dir: &std::path::Path,
+    thumb_dir: &std::path::Path,
+    gallery_gate: &crate::batch_transaction::GalleryPublicationGate,
+    after_acquire: &dyn Fn(usize),
+    after_release: &dyn Fn(usize),
+) {
+    let mut walker = walkdir::WalkDir::new(output_dir).max_depth(1).into_iter();
+    let mut observation = 0_usize;
+    loop {
+        // One read authority owns the full observation: directory iterator
+        // advance, entry metadata, format classification, and source decode.
+        // A publisher can therefore run only before or after one entry, never
+        // in the middle of deciding what that entry contains.
+        let gallery_reader = gallery_gate.blocking_read();
+        after_acquire(observation);
+        let entry = walker.next();
+        let done = entry.is_none();
+        if let Some(Ok(entry)) = entry {
+            let path = entry.path();
+            if path.is_file() {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_lowercase());
+                let is_raster = matches!(
+                    ext.as_deref(),
+                    Some("png" | "jpg" | "jpeg" | "gif" | "apng" | "webp")
+                );
+                let is_video = matches!(ext.as_deref(), Some("mp4"));
+                if is_raster || is_video {
+                    let filename = path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let thumb_path = thumb_dir.join(format!("{filename}.png"));
+                    if !thumb_path.is_file() {
+                        let result = if is_video {
+                            generate_video_thumbnail(path, &thumb_path)
+                        } else {
+                            generate_server_thumbnail(path, &thumb_path)
+                        };
+                        if let Err(e) = result {
+                            tracing::warn!(
+                                "failed to generate thumbnail for {}: {e}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        drop(gallery_reader);
+        after_release(observation);
+        observation += 1;
+        if done {
+            break;
+        }
+    }
+}
+
+pub fn spawn_thumbnail_warmup(
+    config: &mold_core::Config,
+    gallery_gate: crate::batch_transaction::GalleryPublicationGate,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !thumbnail_warmup_enabled() {
+        tracing::info!("thumbnail warmup disabled; thumbnails will be generated on demand");
+        return None;
+    }
+
+    let output_dir = config.effective_output_dir();
+    Some(tokio::spawn(async move {
+        let join = tokio::task::spawn_blocking(move || {
+            let thumb_dir = server_thumbnail_dir();
+            warm_gallery_thumbnails(&output_dir, &thumb_dir, &gallery_gate, &|_| {}, &|_| {});
+        })
+        .await;
+        if let Err(error) = join {
+            tracing::warn!(%error, "thumbnail warmup task failed");
+        }
+        tracing::info!("thumbnail warmup complete");
+    }))
+}
+
+fn thumbnail_warmup_enabled() -> bool {
+    std::env::var("MOLD_THUMBNAIL_WARMUP")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
+/// Scan a directory for gallery outputs (images + videos).
+///
+/// Picks up every format `OutputFormat` can emit: png / jpg / jpeg / gif /
+/// apng / webp / mp4. For files with no embedded `mold:parameters` chunk
+/// (notably gif / webp / mp4), we synthesize a stub `OutputMetadata` from
+/// the filename so the UI can still display them alongside annotated items.
+///
+/// Invalid files are filtered out at scan time rather than surfaced as
+/// broken tiles in the UI. "Invalid" here means any of:
+/// - below a format-specific size floor (tiny stubs left by abandoned
+///   writes, aborted generations, or test harnesses)
+/// - no decodable image header (raster formats)
+/// - no `ftyp` box at the start of the file (mp4)
+///
+/// This is a header-only validation, not a full pixel decode, so a file
+/// that passes the check can still be corrupt mid-stream (e.g. broken
+/// IDAT CRC). Those fall through to the thumbnail endpoint which serves
+/// the raw bytes as a last resort.
+#[cfg(test)]
+fn scan_gallery_dir(dir: &std::path::Path) -> Vec<mold_core::GalleryImage> {
+    scan_gallery_dir_with_archive(
+        dir,
+        &crate::batch_transaction::CommittedArchiveIndex::default(),
+    )
+}
+
+fn scan_gallery_dir_with_archive(
+    dir: &std::path::Path,
+    archive_index: &crate::batch_transaction::CommittedArchiveIndex,
+) -> Vec<mold_core::GalleryImage> {
+    let mut images: Vec<mold_core::GalleryImage> = mold_db::scan::scan_output_dir(dir)
+        .filter_map(|item| match item {
+            mold_db::scan::ScanItem::Valid(file) => Some(file),
+            _ => None,
+        })
+        .filter_map(|file| {
+            if archive_index.is_retired(&file.filename) {
+                return None;
+            }
+            if let Some(entry) = archive_index.get(&file.filename) {
+                return Some(entry.record().to_gallery_image());
+            }
+            let timestamp = file.timestamp_secs();
+            let size_bytes = file.size_u64();
+            let (metadata, synthetic) = mold_db::metadata_io::read_or_synthesize(
+                &file.path,
+                file.format,
+                &file.filename,
+                timestamp,
+            );
+            Some(mold_core::GalleryImage {
+                filename: file.filename,
+                metadata,
+                timestamp,
+                format: Some(file.format),
+                size_bytes: Some(size_bytes),
+                metadata_synthetic: synthetic,
+            })
+        })
+        .collect();
+
+    images.sort_by_key(|img| std::cmp::Reverse(img.timestamp));
+    images
+}
+
+// ── /api/config/model/:name/placement (Agent C, model-ui-overhaul §3) ────────
+
+/// Read the saved per-model placement default so an editor can hydrate its
+/// controls before letting the user edit-and-save (without which a save
+/// silently clobbers the persisted placement with defaults). Returns the raw
+/// persisted value — not the env-overlaid `resolved_placement` — so a `404`
+/// faithfully means "nothing saved for this model".
+async fn get_model_placement(
+    State(state): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Result<Json<mold_core::types::DevicePlacement>, ApiError> {
+    let cfg = state.config.read().await;
+    match cfg.models.get(&name).and_then(|mc| mc.placement.clone()) {
+        Some(placement) => Ok(Json(placement)),
+        None => Err(ApiError::not_found(format!(
+            "no placement saved for model '{name}'"
+        ))),
+    }
+}
+
+async fn put_model_placement(
+    State(state): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(placement): Json<mold_core::types::DevicePlacement>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    validate_multi_gpu_placement(&state, Some(&placement))?;
+    {
+        let mut cfg = state.config.write().await;
+        cfg.set_model_placement(&name, Some(placement.clone()));
+        cfg.save().map_err(|e| {
+            tracing::warn!("failed to persist placement to config.toml: {e}");
+            ApiError::internal(format!("failed to persist placement to config.toml: {e}"))
+        })?;
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "model": name,
+    })))
+}
+
+async fn delete_model_placement(
+    State(state): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let mut cfg = state.config.write().await;
+    cfg.set_model_placement(&name, None);
+    cfg.save().map_err(|e| {
+        tracing::warn!("failed to persist placement removal to config.toml: {e}");
+        ApiError::internal(format!(
+            "failed to persist placement removal to config.toml: {e}"
+        ))
+    })?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+// ── /api/openapi.json ─────────────────────────────────────────────────────────
+
+async fn openapi_json() -> impl IntoResponse {
+    Json(ApiDoc::openapi())
+}
+
+// ── /api/docs ─────────────────────────────────────────────────────────────────
+
+async fn scalar_docs() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/html")],
+        r#"<!DOCTYPE html>
+<html>
+<head>
+  <title>mold API</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+</head>
+<body>
+  <script id="api-reference" data-url="/api/openapi.json"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+</body>
+</html>"#,
+    )
+}
+
+// ─── Downloads UI (Agent A) ──────────────────────────────────────────────────
+
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+pub struct CreateDownloadBody {
+    pub model: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct CreateDownloadResponse {
+    pub id: String,
+    pub position: usize,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/downloads",
+    tag = "downloads",
+    request_body = CreateDownloadBody,
+    responses(
+        (status = 200, description = "Enqueued; position 0 = will start immediately", body = CreateDownloadResponse),
+        (status = 400, description = "Unknown model"),
+        (status = 409, description = "Already active or queued; body contains existing id", body = CreateDownloadResponse),
+    )
+)]
+pub async fn create_download(
+    State(state): State<AppState>,
+    Json(body): Json<CreateDownloadBody>,
+) -> axum::response::Response {
+    use crate::downloads::{EnqueueError, EnqueueOutcome};
+    match state.downloads.enqueue(body.model.clone()).await {
+        Ok((id, position, EnqueueOutcome::Created)) => (
+            StatusCode::OK,
+            Json(CreateDownloadResponse { id, position }),
+        )
+            .into_response(),
+        Ok((id, position, EnqueueOutcome::AlreadyPresent)) => (
+            StatusCode::CONFLICT,
+            Json(CreateDownloadResponse { id, position }),
+        )
+            .into_response(),
+        Err(EnqueueError::UnknownModel(_)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("unknown model '{}'. Run 'mold list' to see available models.", body.model)
+            })),
+        )
+            .into_response(),
+        Err(EnqueueError::LockPoisoned) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "download queue state is corrupt" })),
+        )
+            .into_response(),
+    }
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/downloads/{id}",
+    tag = "downloads",
+    params(("id" = String, Path, description = "Job id")),
+    responses(
+        (status = 204, description = "Cancelled"),
+        (status = 404, description = "Unknown id"),
+    )
+)]
+pub async fn delete_download(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> axum::response::Response {
+    if state.downloads.cancel(&id).await {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("unknown download id '{id}'") })),
+        )
+            .into_response()
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/downloads",
+    tag = "downloads",
+    responses((status = 200, description = "Current queue state"))
+)]
+pub async fn list_downloads(State(state): State<AppState>) -> axum::response::Response {
+    Json(state.downloads.listing().await).into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/downloads/stream",
+    tag = "downloads",
+    responses((status = 200, description = "SSE stream of DownloadEvent JSON")),
+)]
+pub async fn stream_downloads(
+    State(state): State<AppState>,
+) -> Sse<
+    impl futures_core::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+> {
+    use axum::response::sse::Event;
+    use tokio_stream::wrappers::BroadcastStream;
+    use tokio_stream::StreamExt as _;
+
+    // Subscribe BEFORE snapshotting so any event arriving during the
+    // snapshot read is queued in the broadcast channel instead of being
+    // missed. The first frame we yield is `Snapshot { listing }` —
+    // mirrors `/api/resources/stream`'s initial-snapshot pattern so a
+    // freshly-mounted SPA paints current state without waiting for the
+    // next delta.
+    let rx = state.downloads.subscribe();
+    let initial = state.downloads.listing().await;
+    let snapshot_event = mold_core::types::DownloadEvent::Snapshot { listing: initial };
+
+    let stream = async_stream::stream! {
+        let data = serde_json::to_string(&snapshot_event).unwrap_or_else(|_| "{}".to_string());
+        yield Ok::<_, std::convert::Infallible>(Event::default().event("download").data(data));
+
+        let mut bs = BroadcastStream::new(rx);
+        while let Some(item) = bs.next().await {
+            match item {
+                Ok(event) => {
+                    let data = serde_json::to_string(&event)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    yield Ok(Event::default().event("download").data(data));
+                }
+                // Slow subscribers see lag silently; the snapshot above
+                // already carries the full state so we don't need to
+                // resync on every drop.
+                Err(_lagged) => continue,
+            }
+        }
+    };
+
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+// ── Resource telemetry (Agent B scope) ───────────────────────────────────────
+
+/// `GET /api/resources` — one-shot JSON snapshot from the aggregator cache.
+/// Returns 503 if the aggregator has not yet fired (first 1 s after startup
+/// and before `spawn_aggregator` has run).
+async fn get_resources(State(state): State<AppState>) -> Result<Json<ResourceSnapshot>, ApiError> {
+    match state.resources.latest() {
+        Some(snap) => Ok(Json(snap)),
+        None => Err(ApiError::internal_with_status(
+            "resource telemetry not ready",
+            StatusCode::SERVICE_UNAVAILABLE,
+        )),
+    }
+}
+
+/// `GET /api/resources/stream` — SSE stream of `ResourceSnapshot` frames.
+/// Event name: `snapshot`. Matches the keepalive cadence of `/api/generate/stream`.
+async fn get_resources_stream(
+    State(state): State<AppState>,
+) -> Sse<impl futures_core::Stream<Item = Result<SseEvent, Infallible>>> {
+    use tokio_stream::wrappers::BroadcastStream;
+
+    let rx = state.resources.subscribe();
+    // Attach the cached `latest` snapshot as the first frame so clients
+    // don't wait up to one full tick for their initial value.
+    let initial = state.resources.latest();
+
+    let stream = async_stream::stream! {
+        if let Some(snap) = initial {
+            yield Ok::<_, Infallible>(snapshot_to_sse(&snap));
+        }
+        let mut bs = BroadcastStream::new(rx);
+        while let Some(item) = bs.next().await {
+            match item {
+                Ok(snap) => yield Ok(snapshot_to_sse(&snap)),
+                // Lag is normal for slow clients — skip dropped frames
+                // silently; the next one will catch them up.
+                Err(_lagged) => continue,
+            }
+        }
+    };
+
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+fn snapshot_to_sse(snap: &ResourceSnapshot) -> SseEvent {
+    match serde_json::to_string(snap) {
+        Ok(data) => SseEvent::default().event("snapshot").data(data),
+        Err(e) => SseEvent::default()
+            .event("error")
+            .data(format!("{{\"message\":\"serialize failed: {e}\"}}")),
+    }
+}
+
+/// `GET /api/events` — SSE stream of server-wide [`mold_core::ServerEvent`]s:
+/// job lifecycle, gallery mutations, queue replans, and semantic device
+/// lifecycle/health transitions. One connection observes the whole server.
+/// Deltas only — bootstrap or repair gaps from `GET /api/queue`,
+/// `GET /api/devices`, and `GET /api/gallery`. Raw utilization/memory
+/// telemetry remains on `/api/resources/stream`. Event name: `event`.
+/// Feature-detect via `capabilities.events.available`.
+#[utoipa::path(
+    get,
+    path = "/api/events",
+    tag = "server",
+    responses(
+        (status = 200, description = "SSE stream of server lifecycle events", content_type = "text/event-stream")
+    )
+)]
+async fn stream_events(
+    State(state): State<AppState>,
+) -> Sse<impl futures_core::Stream<Item = Result<SseEvent, Infallible>>> {
+    use tokio_stream::wrappers::BroadcastStream;
+
+    let rx = state.events.subscribe();
+    let stream = async_stream::stream! {
+        let mut bs = BroadcastStream::new(rx);
+        while let Some(item) = bs.next().await {
+            match item {
+                Ok(ev) => yield Ok::<_, Infallible>(server_event_to_sse(&ev)),
+                // Lagged receivers skip the gap; REST endpoints are the
+                // recovery path for anything missed.
+                Err(_lagged) => continue,
+            }
+        }
+    };
+
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+fn server_event_to_sse(ev: &mold_core::ServerEvent) -> SseEvent {
+    match serde_json::to_string(ev) {
+        Ok(data) => SseEvent::default().event("event").data(data),
+        // json! escapes the error text — quotes/newlines in `e` must not
+        // produce an invalid JSON frame.
+        Err(e) => SseEvent::default()
+            .event("error")
+            .data(serde_json::json!({ "message": format!("serialize failed: {e}") }).to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    struct TrackingUpscaler {
+        unloaded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        unloaded_on: std::sync::Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+    }
+
+    impl mold_inference::UpscaleEngine for TrackingUpscaler {
+        fn upscale(
+            &mut self,
+            _req: &mold_core::UpscaleRequest,
+        ) -> anyhow::Result<mold_core::UpscaleResponse> {
+            unreachable!("cleanup test never runs inference")
+        }
+
+        fn model_name(&self) -> &str {
+            "tracking-upscaler"
+        }
+
+        fn is_loaded(&self) -> bool {
+            !self.unloaded.load(Ordering::SeqCst)
+        }
+
+        fn load(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn unload(&mut self) {
+            *self.unloaded_on.lock().unwrap() = Some(std::thread::current().id());
+            self.unloaded.store(true, Ordering::SeqCst);
+        }
+
+        fn scale_factor(&self) -> u32 {
+            4
+        }
+
+        fn set_on_progress(&mut self, _callback: mold_inference::progress::ProgressCallback) {}
+
+        fn clear_on_progress(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn clearing_upscaler_cache_unloads_before_drop() {
+        let (queue_tx, _queue_rx) = tokio::sync::mpsc::channel(1);
+        let state = AppState::empty(
+            mold_core::Config::default(),
+            crate::state::QueueHandle::new(queue_tx),
+            AppState::empty_gpu_pool_for_test(),
+            1,
+        );
+        let unloaded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unloaded_on = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let runtime_thread = std::thread::current().id();
+        *state.upscaler_cache.lock().unwrap() = Some(Box::new(TrackingUpscaler {
+            unloaded: unloaded.clone(),
+            unloaded_on: unloaded_on.clone(),
+        }));
+
+        clear_global_upscaler_cache(&state).await;
+
+        assert!(unloaded.load(Ordering::SeqCst));
+        assert_ne!(
+            unloaded_on.lock().unwrap().as_ref(),
+            Some(&runtime_thread),
+            "upscaler teardown must not run on the async runtime thread"
+        );
+        assert!(state.upscaler_cache.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn generation_placement_normalization_honors_request_over_persisted_defaults() {
+        let mut config = mold_core::Config::default();
+        config.set_model_placement(
+            "flux-dev:q4",
+            Some(mold_core::types::DevicePlacement {
+                text_encoders: mold_core::types::DeviceRef::Cpu,
+                advanced: None,
+            }),
+        );
+        let (queue_tx, _queue_rx) = tokio::sync::mpsc::channel(1);
+        let state = AppState::empty(
+            config,
+            crate::state::QueueHandle::new(queue_tx),
+            AppState::empty_gpu_pool_for_test(),
+            1,
+        );
+        let mut request: mold_core::GenerateRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "a cat",
+            "model": "flux-dev:q4",
+            "width": 512,
+            "height": 512,
+            "steps": 4,
+            "guidance": 1.0,
+            "batch_size": 1,
+            "strength": 0.75
+        }))
+        .unwrap();
+
+        normalize_generation_placement(&state, &mut request).await;
+        assert_eq!(
+            request
+                .placement
+                .as_ref()
+                .expect("persisted placement applied")
+                .text_encoders,
+            mold_core::types::DeviceRef::Cpu
+        );
+
+        request.placement = Some(mold_core::types::DevicePlacement {
+            text_encoders: mold_core::types::DeviceRef::Auto,
+            advanced: Some(mold_core::types::AdvancedPlacement {
+                transformer: mold_core::types::DeviceRef::device(
+                    "cuda:0123456789abcdef0123456789abcdef",
+                ),
+                ..Default::default()
+            }),
+        });
+        normalize_generation_placement(&state, &mut request).await;
+        let effective = request.placement.expect("request placement retained");
+        assert_eq!(effective.text_encoders, mold_core::types::DeviceRef::Auto);
+        assert!(matches!(
+            effective
+                .advanced
+                .expect("request advanced placement")
+                .transformer,
+            mold_core::types::DeviceRef::Device { .. }
+        ));
+    }
+
+    #[test]
+    fn expand_config_for_request_threads_style() {
+        let settings = mold_core::expand::ExpandSettings::default();
+        let req = mold_core::ExpandRequest {
+            prompt: "a cat".to_string(),
+            model_family: "flux".to_string(),
+            variations: 2,
+            style: Some("oil painting".to_string()),
+        };
+        let config = expand_config_for_request(&settings, &req);
+        assert_eq!(config.style.as_deref(), Some("oil painting"));
+        assert_eq!(config.model_family, "flux");
+        assert_eq!(config.variations, 2);
+
+        let bare = mold_core::ExpandRequest {
+            prompt: "a cat".to_string(),
+            model_family: "flux".to_string(),
+            variations: 1,
+            style: None,
+        };
+        assert!(expand_config_for_request(&settings, &bare).style.is_none());
+    }
+
+    #[test]
+    fn local_expand_capability_reports_feature_and_model_facts_separately() {
+        let settings = mold_core::expand::ExpandSettings::default();
+        let missing = expand_capabilities(&settings, false);
+        let present = expand_capabilities(&settings, true);
+
+        assert_eq!(missing.backend, mold_core::ExpandBackend::Local);
+        assert_eq!(missing.configured, cfg!(feature = "expand"));
+        assert_eq!(missing.model_present, Some(false));
+        assert_eq!(present.configured, cfg!(feature = "expand"));
+        assert_eq!(present.model_present, Some(true));
+    }
+
+    #[test]
+    fn api_expand_capability_does_not_claim_external_reachability() {
+        let settings = mold_core::expand::ExpandSettings {
+            backend: "http://localhost:11434".into(),
+            ..Default::default()
+        };
+        let capability = expand_capabilities(&settings, false);
+
+        assert_eq!(capability.backend, mold_core::ExpandBackend::Api);
+        assert!(capability.configured);
+        assert_eq!(capability.model_present, None);
+
+        let unconfigured = mold_core::expand::ExpandSettings {
+            backend: "   ".into(),
+            ..Default::default()
+        };
+        let capability = expand_capabilities(&unconfigured, true);
+        assert_eq!(capability.backend, mold_core::ExpandBackend::Api);
+        assert!(!capability.configured);
+        assert_eq!(capability.model_present, None);
+    }
+
+    #[test]
+    fn dispatch_capability_reports_authority_without_implying_live_cutover() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let legacy_handle = crate::scheduler::ScheduledWorkHandle::for_mode(
+            tx,
+            crate::dispatch_mode::DispatchMode::Legacy,
+        );
+        let legacy = dispatch_capabilities(&legacy_handle);
+        assert_eq!(legacy.active_mode.as_deref(), Some("legacy"));
+        assert!(!legacy.v2_authoritative);
+        assert!(!legacy.observes_v2_decisions);
+        let legacy_devices = device_capabilities(&legacy_handle);
+        assert!(!legacy_devices.lifecycle);
+        assert!(!legacy_devices.planned_lanes);
+        assert!(!legacy_devices.learned_eta);
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let observe_handle = crate::scheduler::ScheduledWorkHandle::for_mode(
+            tx,
+            crate::dispatch_mode::DispatchMode::Observe,
+        );
+        let observe = dispatch_capabilities(&observe_handle);
+        assert_eq!(observe.active_mode.as_deref(), Some("observe"));
+        assert!(!observe.v2_authoritative);
+        assert!(observe.observes_v2_decisions);
+        let observe_devices = device_capabilities(&observe_handle);
+        assert!(!observe_devices.lifecycle);
+        assert!(!observe_devices.planned_lanes);
+        assert!(!observe_devices.learned_eta);
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let v2_handle = crate::scheduler::ScheduledWorkHandle::for_mode(
+            tx,
+            crate::dispatch_mode::DispatchMode::V2,
+        );
+        let v2 = dispatch_capabilities(&v2_handle);
+        assert_eq!(v2.active_mode.as_deref(), Some("v2"));
+        assert!(v2.v2_authoritative);
+        assert!(!v2.observes_v2_decisions);
+        assert_eq!(v2.modes, ["legacy", "observe", "v2"]);
+        let v2_devices = device_capabilities(&v2_handle);
+        assert!(v2_devices.lifecycle);
+        assert!(v2_devices.planned_lanes);
+        assert!(v2_devices.learned_eta);
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let maintenance = crate::scheduler::ScheduledWorkHandle::for_runtime(
+            tx,
+            crate::dispatch_mode::DispatchMode::V2,
+            false,
+            false,
+        );
+        let maintenance = dispatch_capabilities(&maintenance);
+        assert_eq!(maintenance.active_mode.as_deref(), Some("v2"));
+        assert!(!maintenance.v2_authoritative);
+        assert!(!maintenance.observes_v2_decisions);
+    }
+
+    fn env_lock() -> &'static std::sync::Mutex<()> {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        &ENV_LOCK
+    }
+
+    #[test]
+    fn disk_usage_for_path_picks_longest_matching_mount() {
+        let disks = vec![
+            (std::path::PathBuf::from("/"), 100, 10),
+            (std::path::PathBuf::from("/data"), 500, 50),
+        ];
+        let usage = disk_usage_for_path(&disks, std::path::Path::new("/data/models")).unwrap();
+        assert_eq!(usage.total_bytes, 500);
+        assert_eq!(usage.free_bytes, 50);
+        // A path outside /data falls back to the root mount.
+        let usage = disk_usage_for_path(&disks, std::path::Path::new("/home/u/models")).unwrap();
+        assert_eq!(usage.total_bytes, 100);
+    }
+
+    #[test]
+    fn disk_usage_for_path_component_boundaries_and_no_match() {
+        let disks = vec![(std::path::PathBuf::from("/data"), 500, 50)];
+        // `/database` is not under the `/data` mount — prefix matching must be
+        // per path component, not per byte.
+        assert_eq!(
+            disk_usage_for_path(&disks, std::path::Path::new("/database/models")),
+            None
+        );
+        // No mount matches at all (e.g. relative path) → None.
+        assert_eq!(
+            disk_usage_for_path(&disks, std::path::Path::new("relative/models")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_models_dir_resolves_symlinks_for_mount_matching() {
+        // A symlinked models dir (`ln -s /Volumes/Big/models ~/.mold/models`)
+        // must resolve to the target's filesystem: the longest-prefix mount
+        // match has to run against the canonical target path, not the
+        // symlink's own location.
+        let tmp = tempfile::tempdir().unwrap();
+        // Canonicalize the tempdir itself so the fake mount table matches on
+        // platforms where the temp root is itself a symlink (/tmp, /var).
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let target = root.join("big-volume").join("models");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("link-models");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let resolved = canonical_models_dir(&link);
+        assert_eq!(resolved, target);
+
+        // With a mount table containing the symlink target's volume, the
+        // canonicalized path must pick that mount over the root fallback.
+        let disks = vec![
+            (std::path::PathBuf::from("/"), 100, 10),
+            (root.join("big-volume"), 500, 50),
+        ];
+        let usage = disk_usage_for_path(&disks, &resolved).unwrap();
+        assert_eq!(usage.total_bytes, 500);
+        assert_eq!(usage.free_bytes, 50);
+    }
+
+    #[test]
+    fn canonical_models_dir_falls_back_to_the_literal_path() {
+        // A models dir that doesn't exist yet must not panic or change the
+        // matching behavior — the raw path is used as-is.
+        let missing = std::path::Path::new("/definitely/not/a/real/mold/models/dir");
+        assert_eq!(canonical_models_dir(missing), missing.to_path_buf());
+    }
+
+    #[test]
+    fn clean_error_message_strips_backtrace() {
+        let err = anyhow::anyhow!(
+            "DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")\n\
+             \x20  0: candle_core::error::Error::bt\n\
+             \x20           at /home/user/.cargo/git/candle/src/error.rs:264:25\n\
+             \x20  1: <core::result::Result<O,E> as candle_core::cuda_backend::error::WrapErr<O>>::w\n\
+             \x20           at /home/user/.cargo/git/candle/src/cuda_backend/error.rs:60:65"
+        );
+        let msg = clean_error_message(&err);
+        assert_eq!(
+            msg,
+            "DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")"
+        );
+    }
+
+    #[test]
+    fn clean_error_message_preserves_simple_error() {
+        let err = anyhow::anyhow!("model not found: flux-dev:q4");
+        let msg = clean_error_message(&err);
+        assert_eq!(msg, "model not found: flux-dev:q4");
+    }
+
+    #[test]
+    fn clean_error_message_preserves_multiline_without_backtrace() {
+        let err = anyhow::anyhow!("validation failed\nprompt is empty\nsteps must be > 0");
+        let msg = clean_error_message(&err);
+        assert_eq!(msg, "validation failed\nprompt is empty\nsteps must be > 0");
+    }
+
+    #[test]
+    fn clean_error_message_strips_high_numbered_frames() {
+        let err = anyhow::anyhow!(
+            "some error\n\
+             \x20 10: tokio::runtime::task::core::Core<T,S>::poll at /home/user/.cargo/tokio/src/core.rs:375\n\
+             \x20 11: std::panicking::catch_unwind at /nix/store/rust/src/panicking.rs:544"
+        );
+        let msg = clean_error_message(&err);
+        assert_eq!(msg, "some error");
+    }
+
+    #[test]
+    fn clean_error_message_empty_fallback() {
+        // An error whose Display starts immediately with a backtrace-like line
+        let err = anyhow::anyhow!("0: candle_core::error::Error::bt at /some/path.rs:10:5");
+        let msg = clean_error_message(&err);
+        // Should fall back to root_cause since all lines look like backtrace
+        assert!(!msg.is_empty());
+    }
+
+    #[test]
+    fn clean_error_message_renders_full_anyhow_chain() {
+        // Wrapped errors must surface the root cause; previously the outer
+        // `with_context` swallowed everything below it (cv:2739091 truncated
+        // checkpoint surfaced as "mmap single-file checkpoint at …" with no
+        // hint that the safetensors data was short).
+        let root = std::io::Error::new(std::io::ErrorKind::InvalidData, "bytes past end");
+        let err: anyhow::Error = anyhow::Error::new(root)
+            .context("validate single-file checkpoint at /tmp/foo.safetensors");
+        let msg = clean_error_message(&err);
+        assert!(
+            msg.contains("validate single-file checkpoint") && msg.contains("bytes past end"),
+            "expected both context layers in the rendered chain, got: {msg}",
+        );
+    }
+
+    #[test]
+    fn save_image_to_dir_creates_directory_and_writes_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "mold-save-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(!dir.exists());
+
+        let img = mold_core::ImageData {
+            data: vec![0x89, 0x50, 0x4E, 0x47], // PNG magic bytes
+            format: mold_core::OutputFormat::Png,
+            width: 64,
+            height: 64,
+            index: 0,
+        };
+
+        save_image_to_dir(&dir, &img, "test-model:q8", 1);
+
+        assert!(dir.exists(), "directory should be created");
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(files.len(), 1, "should have exactly one file");
+        let file = files[0].as_ref().unwrap();
+        let filename = file.file_name().to_str().unwrap().to_string();
+        assert!(filename.starts_with("mold-test-model-q8-"), "{filename}");
+        assert!(filename.ends_with(".png"), "{filename}");
+        let contents = std::fs::read(file.path()).unwrap();
+        assert_eq!(contents, vec![0x89, 0x50, 0x4E, 0x47]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_image_to_dir_batch_includes_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "mold-save-batch-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let img = mold_core::ImageData {
+            data: vec![0xFF, 0xD8], // JPEG magic
+            format: mold_core::OutputFormat::Jpeg,
+            width: 64,
+            height: 64,
+            index: 2,
+        };
+
+        save_image_to_dir(&dir, &img, "flux-dev", 4);
+
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(files.len(), 1);
+        let filename = files[0]
+            .as_ref()
+            .unwrap()
+            .file_name()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            filename.contains("-2.jpeg"),
+            "batch index in name: {filename}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_image_to_dir_invalid_path_logs_warning_no_panic() {
+        // Saving to a path that can't be created should not panic
+        let img = mold_core::ImageData {
+            data: vec![0x00],
+            format: mold_core::OutputFormat::Png,
+            width: 1,
+            height: 1,
+            index: 0,
+        };
+        // /dev/null/impossible can't be created as a directory
+        save_image_to_dir(
+            std::path::Path::new("/dev/null/impossible"),
+            &img,
+            "test",
+            1,
+        );
+        // Test passes if no panic occurred
+    }
+
+    #[test]
+    fn thumbnail_warmup_is_disabled_by_default() {
+        let _guard = env_lock().lock().unwrap();
+        unsafe {
+            std::env::remove_var("MOLD_THUMBNAIL_WARMUP");
+        }
+        assert!(!thumbnail_warmup_enabled());
+    }
+
+    #[test]
+    fn thumbnail_warmup_accepts_truthy_env_values() {
+        let _guard = env_lock().lock().unwrap();
+        unsafe {
+            std::env::set_var("MOLD_THUMBNAIL_WARMUP", "1");
+        }
+        assert!(thumbnail_warmup_enabled());
+        unsafe {
+            std::env::set_var("MOLD_THUMBNAIL_WARMUP", "true");
+        }
+        assert!(thumbnail_warmup_enabled());
+        unsafe {
+            std::env::set_var("MOLD_THUMBNAIL_WARMUP", "YES");
+        }
+        assert!(thumbnail_warmup_enabled());
+        unsafe {
+            std::env::remove_var("MOLD_THUMBNAIL_WARMUP");
+        }
+    }
+
+    #[test]
+    fn thumbnail_warmup_rejects_falsey_env_values() {
+        let _guard = env_lock().lock().unwrap();
+        unsafe {
+            std::env::set_var("MOLD_THUMBNAIL_WARMUP", "0");
+        }
+        assert!(!thumbnail_warmup_enabled());
+        unsafe {
+            std::env::set_var("MOLD_THUMBNAIL_WARMUP", "false");
+        }
+        assert!(!thumbnail_warmup_enabled());
+        unsafe {
+            std::env::remove_var("MOLD_THUMBNAIL_WARMUP");
+        }
+    }
+
+    #[test]
+    fn content_type_covers_every_output_format() {
+        assert_eq!(content_type_for_filename("a.png"), "image/png");
+        assert_eq!(content_type_for_filename("a.PNG"), "image/png");
+        assert_eq!(content_type_for_filename("a.jpg"), "image/jpeg");
+        assert_eq!(content_type_for_filename("a.jpeg"), "image/jpeg");
+        assert_eq!(content_type_for_filename("a.gif"), "image/gif");
+        assert_eq!(content_type_for_filename("a.webp"), "image/webp");
+        assert_eq!(content_type_for_filename("a.apng"), "image/apng");
+        assert_eq!(content_type_for_filename("a.mp4"), "video/mp4");
+        assert_eq!(
+            content_type_for_filename("a.unknown"),
+            "application/octet-stream"
+        );
+    }
+    // ── Gallery validation ───────────────────────────────────────────────
+    // The guard-rail pure functions live in `mold_db::metadata_io` (with
+    // their own unit tests); these end-to-end scans pin that the server
+    // gallery keeps consuming them correctly.
+
+    /// Create a scratch directory unique to this test and delete it on drop.
+    /// Using `std::env::temp_dir()` rather than pulling in a `tempfile`
+    /// dev-dep for two tests' worth of fixtures.
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let mut p = std::env::temp_dir();
+            p.push(format!("mold-gallery-test-{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).expect("create tempdir");
+            Self(p)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Encode a noisy PNG in-memory via the `image` crate. The checkerboard
+    /// pattern resists zlib compression so the encoded bytes exceed the
+    /// gallery size floor — a solid-color PNG of the same dimensions would
+    /// compress to ~80 bytes and be filtered out by the size guard.
+    fn make_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(width, height, |x, y| {
+            let n = (x.wrapping_mul(37) ^ y.wrapping_mul(131)) as u8;
+            image::Rgb([n, n.wrapping_add(85), n.wrapping_sub(17)])
+        });
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("encode png");
+        buf
+    }
+
+    #[test]
+    fn scan_gallery_dir_filters_invalid_and_keeps_valid() {
+        let td = TempDir::new("scan");
+        let dir = td.path();
+
+        // A valid PNG large enough to exceed the 256-byte raster size floor.
+        std::fs::write(dir.join("mold-model-1000.png"), make_png_bytes(32, 32)).unwrap();
+
+        // Truncated raster that passes size floor but has no valid header.
+        let mut junk = vec![0u8; 512];
+        junk[..4].copy_from_slice(b"JUNK");
+        std::fs::write(dir.join("mold-broken-2000.png"), &junk).unwrap();
+
+        // Tiny raster under the size floor (sub-IHDR).
+        std::fs::write(
+            dir.join("mold-tiny-3000.png"),
+            b"\x89PNG\r\n\x1a\n", // 8 bytes: signature only
+        )
+        .unwrap();
+
+        // Valid-enough mp4 (ftyp at offset 4) — should survive.
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&[0x00, 0x00, 0x00, 0x20]);
+        mp4.extend_from_slice(b"ftyp");
+        mp4.extend_from_slice(b"isom\x00\x00\x02\x00");
+        // Pad above the 4096-byte mp4 size floor so it isn't filtered on
+        // size alone — the scan still checks ftyp either way.
+        mp4.resize(8192, 0);
+        std::fs::write(dir.join("mold-ltx-4000.mp4"), &mp4).unwrap();
+
+        // Mp4 extension but no ftyp.
+        let bad_mp4 = vec![0u8; 8192];
+        std::fs::write(dir.join("mold-no-ftyp-5000.mp4"), &bad_mp4).unwrap();
+
+        // Unsupported extension — ignored entirely.
+        std::fs::write(dir.join("random.txt"), b"not an output").unwrap();
+
+        let results = scan_gallery_dir(dir);
+        let names: Vec<&str> = results.iter().map(|i| i.filename.as_str()).collect();
+        assert!(
+            names.contains(&"mold-model-1000.png"),
+            "valid PNG should survive: {names:?}"
+        );
+        assert!(
+            names.contains(&"mold-ltx-4000.mp4"),
+            "valid MP4 with ftyp should survive: {names:?}"
+        );
+        assert!(
+            !names.contains(&"mold-broken-2000.png"),
+            "PNG with no valid header should be filtered: {names:?}"
+        );
+        assert!(
+            !names.contains(&"mold-tiny-3000.png"),
+            "under-size PNG stub should be filtered: {names:?}"
+        );
+        assert!(
+            !names.contains(&"mold-no-ftyp-5000.mp4"),
+            "MP4 without ftyp should be filtered: {names:?}"
+        );
+        assert_eq!(names.len(), 2, "only the 2 valid fixtures remain");
+    }
+
+    #[test]
+    fn solid_black_png_is_filtered_at_scan_time() {
+        let td = TempDir::new("black");
+        let dir = td.path();
+
+        // A 256×256 solid-black PNG — definitely below the suspect-size
+        // threshold (compresses to a few hundred bytes) and every pixel is
+        // below the channel ceiling.
+        let black = image::RgbImage::from_pixel(256, 256, image::Rgb([0, 0, 0]));
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgb8(black)
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(dir.join("mold-noisy-1000.png"), &buf).unwrap();
+
+        // A normal noisy PNG with the same dimensions — should survive.
+        std::fs::write(dir.join("mold-valid-2000.png"), make_png_bytes(256, 256)).unwrap();
+
+        let results = scan_gallery_dir(dir);
+        let names: Vec<&str> = results.iter().map(|i| i.filename.as_str()).collect();
+        assert!(
+            !names.contains(&"mold-noisy-1000.png"),
+            "solid-black PNG should be filtered: {names:?}"
+        );
+        assert!(
+            names.contains(&"mold-valid-2000.png"),
+            "noisy PNG should survive: {names:?}"
+        );
+    }
+    #[test]
+    fn parse_byte_range_handles_common_forms() {
+        // `bytes=0-499` — first 500 bytes
+        assert_eq!(parse_byte_range("bytes=0-499", 2000), Some((0, 499)));
+        // open-ended `bytes=100-` — from byte 100 to EOF
+        assert_eq!(parse_byte_range("bytes=100-", 2000), Some((100, 1999)));
+        // suffix `bytes=-500` — last 500 bytes
+        assert_eq!(parse_byte_range("bytes=-500", 2000), Some((1500, 1999)));
+        // end past EOF — clamped to last byte
+        assert_eq!(parse_byte_range("bytes=0-9999", 2000), Some((0, 1999)));
+        // whole file
+        assert_eq!(parse_byte_range("bytes=0-1999", 2000), Some((0, 1999)));
+    }
+
+    #[test]
+    fn parse_byte_range_rejects_malformed_and_unsatisfiable() {
+        assert_eq!(parse_byte_range("bytes=", 1000), None);
+        assert_eq!(parse_byte_range("bytes=abc-100", 1000), None);
+        // start past EOF
+        assert_eq!(parse_byte_range("bytes=2000-", 1000), None);
+        // end before start
+        assert_eq!(parse_byte_range("bytes=500-100", 1000), None);
+        // multi-range not supported
+        assert_eq!(parse_byte_range("bytes=0-10,20-30", 1000), None);
+        // suffix of 0 bytes is meaningless
+        assert_eq!(parse_byte_range("bytes=-0", 1000), None);
+        // empty file can't satisfy any range
+        assert_eq!(parse_byte_range("bytes=0-10", 0), None);
+        // wrong unit prefix
+        assert_eq!(parse_byte_range("items=0-10", 1000), None);
+    }
+
+    #[test]
+    fn scan_populates_real_dimensions_for_synthesized_metadata() {
+        // Files without an embedded mold:parameters chunk still get their
+        // actual width/height filled in from the header decode — useful for
+        // the SPA's aspect-ratio-preserving layout.
+        let td = TempDir::new("dims");
+        let dir = td.path();
+        std::fs::write(dir.join("mold-nometa-1000.png"), make_png_bytes(128, 96)).unwrap();
+
+        let results = scan_gallery_dir(dir);
+        assert_eq!(results.len(), 1);
+        let entry = &results[0];
+        assert!(entry.metadata_synthetic);
+        assert_eq!(entry.metadata.width, 128);
+        assert_eq!(entry.metadata.height, 96);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn thumbnail_warmup_observes_one_entry_atomically_and_yields_to_writer() {
+        let output = TempDir::new("warmup-output");
+        let thumbs = TempDir::new("warmup-thumbs");
+        std::fs::write(output.path().join("print.png"), make_png_bytes(32, 32)).unwrap();
+        let gate = crate::batch_transaction::GalleryPublicationGate::default();
+        let worker_gate = gate.clone();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+        let (warm_done_tx, warm_done_rx) = std::sync::mpsc::channel();
+        let output_path = output.path().to_path_buf();
+        let thumbs_path = thumbs.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let release_rx = release_rx.clone();
+            warm_gallery_thumbnails(
+                &output_path,
+                &thumbs_path,
+                &worker_gate,
+                &|observation| {
+                    if observation == 0 {
+                        entered_tx.send(()).unwrap();
+                        release_rx.lock().unwrap().recv().unwrap();
+                    }
+                },
+                &|_| {},
+            );
+            warm_done_tx.send(()).unwrap();
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+
+        let (writer_acquired_tx, writer_acquired_rx) = tokio::sync::oneshot::channel();
+        let (writer_release_tx, writer_release_rx) = tokio::sync::oneshot::channel();
+        let writer_gate = gate.clone();
+        let writer = tokio::spawn(async move {
+            let _writer = writer_gate.write().await;
+            let _ = writer_acquired_tx.send(());
+            let _ = writer_release_rx.await;
+        });
+        let mut writer_acquired_rx = writer_acquired_rx;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(25),
+                &mut writer_acquired_rx
+            )
+            .await
+            .is_err(),
+            "writer observed the directory while one warmup entry was only partially inspected"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut writer_acquired_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                warm_done_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "warmup reacquired the reader instead of yielding between entries"
+        );
+        let _ = writer_release_tx.send(());
+        writer.await.unwrap();
+        worker.join().unwrap();
+    }
+}

@@ -1,0 +1,486 @@
+# Desktop App
+
+::: tip Looking for Mold on iPhone?
+The remote-only companion has its own [iPhone App guide](/guide/iphone),
+including LAN/Tailscale setup, Create, Library, Models, Machines, themes, and
+TestFlight distribution.
+:::
+
+mold ships a native macOS and Linux desktop app — a Tauri 2 shell around a
+Vue 3 + TypeScript frontend built on the **Mold Studio** design system. Its Mold
+and Safelight theme families create a disciplined "digital darkroom" that treats
+every generation as a print being developed without recoloring the media itself.
+The workspace rail collapses between 210 px and 62 px, and a StatusPopover at
+its foot summarizes engine and queue activity.
+
+::: info
+The desktop app lives in `desktop/`. Local generation uses Metal on Apple
+Silicon and CUDA on x86_64 Linux.
+:::
+
+![Mold Studio desktop app generating an owl](/screenshots/mold-studio-desktop.png)
+
+_Mold Studio's Create workspace keeps the canvas, prompt, model-aware controls,
+machine status, and live generation progress in one native window._
+
+## Download
+
+Every tagged release ships a signed, notarized, stapled DMG:
+
+**[⬇ Download Mold for macOS (Apple Silicon)](https://github.com/utensils/mold/releases/latest/download/Mold-macos-arm64.dmg)**
+
+Open the DMG and drag **Mold** to Applications — no quarantine dance needed.
+Version-pinned DMGs and `SHA256SUMS` are on the
+[releases page](https://github.com/utensils/mold/releases). You can also build
+from source with the devshell commands below.
+
+Linux builds are currently source/CI distributions: `nix build
+.#mold-desktop` produces the native sm_89 package, with
+`.#mold-desktop-sm86` for RTX 3090/A40 and `.#mold-desktop-sm120` for RTX
+50-series. B200/sm100 is server-only; desktop connects to it remotely.
+`desktop-build` produces the native package on NixOS and a CUDA AppImage on
+conventional Linux. Tagged releases do not publish the AppImage yet.
+
+## What it is
+
+A single native window that puts the full mold workflow behind a keyboard-driven
+UI, instead of the CLI or the browser SPA. The same `mold-ai-server` HTTP + SSE
+surface powers it, so anything the app does maps to a documented endpoint.
+
+## Features
+
+- **Create** — a capability-driven inspector that shows only the
+  controls a model's family supports (negative prompt, scheduler, CFG++, LoRA
+  stack, img2img source/mask/control, video frames/fps/audio). Models are
+  selected and shown throughout queues, downloads, Library metadata, and
+  machine details by their human-readable catalog names even when their stable
+  internal generation ids are `cv:` or `hf:`. For video-only LTX-2 community
+  checkpoints, Mold disables
+  generated audio when the installed files lack an audio VAE or vocoder while
+  keeping image-to-video available. Generation is visualized as a
+  print _developing_: a deterministic grain field, seeded from the job's real
+  seed, resolves in lockstep with `DenoiseStep` events. Batches
+  run sequentially with `base_seed + i`, and a VRAM preflight forecasts fit
+  before you press Generate. Drop a PNG or JPEG from the file manager anywhere
+  in Create to attach it as the current family's source; Mold images with
+  embedded generation metadata also restore their complete saved settings.
+  Prompt expansion follows Batch: Batch 1 is a quick rewrite with undo, while
+  Batch N greater than 1 prepares exactly N editable variations for review
+  before generation. Mold shows and freezes the resolved host for expansion
+  and every sibling. When a Batch 1 rewrite becomes stale, Create immediately
+  offers to re-expand the original for the current model and generate, generate
+  the visible rewrite anyway, or restore the original; generation errors use
+  larger copy with a copy-to-clipboard control. Source, model, host, or count
+  changes keep Batch N reviewed work visible but require refresh or discard
+  before it can run. Generation chrome uses human-readable catalog names while
+  retaining stable IDs internally. Library shows
+  each prepared print's durable batch identity and sibling position. When the
+  expansion model is missing, the same inline area follows its pull on that
+  frozen host through connection, queue, byte/file/ETA progress, readiness, or
+  retry; it never redirects away from the composer or hides prepared work. The
+  right settings inspector resizes from its left divider across 280–480 px,
+  persists committed widths, and defaults to 340 px so all five shape ratios
+  stay on one row; double-click the divider to restore that default. The
+  essentials-only inspector stays compact by default. Toggle **Advanced** to
+  extend capability-gated, always-open icon sections below those essentials in the
+  same scrolling inspector; the canvas remains visible and edits apply
+  immediately. A **↺ Reset** beside the Settings header restores every
+  generation setting to the selected model's defaults while keeping the
+  prompt, the model choice, and any prepared batch size.
+- **Library** — a justified, virtualized contact-sheet grid (the renamed
+  gallery), with a Lightroom-style small-to-large slider in the top toolbar
+  that resizes the contact sheet continuously and remembers its setting, NEW
+  badges on fresh prints, a two-pane lightbox, and a History drawer holding
+  Runs and Prompts. **Space** opens
+  Quick Look, ←/→ navigate, and **Reuse settings** jumps back to Create with
+  every parameter restored. On a print a sequence produced, **Edit sequence**
+  is the primary action and re-enters the original job on the machine that made
+  it so already-rendered clips stay cached. **Duplicate as new** loads the
+  recorded clips as a fresh sequence (if the durable job is gone Mold takes
+  this fallback and says so; if the machine is unreachable it says so and
+  changes nothing). All merges every connected host without repeating
+  matching saved prints, prefers the copy on **This device**, and labels every
+  host where a print is available; source filters retain each host's full
+  gallery. Still images offer full-resolution **Copy image** from tile and
+  lightbox right-click menus.
+- **Models** — one searchable model workspace split into **Installed** and
+  **Discover** segments: installed models in the Installed segment, above
+  the live Hugging Face/Civitai catalog in Discover, filtered by
+  **All / Images / Video** media chips and a model-kind chip row (Models,
+  LoRAs, CLIP, text encoders, VAEs, tokenizers, ControlNet), sorted by
+  downloads, rating, or recency, with compact Grid and Table layouts. Active downloads pin to
+  the top of the view, each showing its source glyph and the host receiving
+  the pull. The desktop reuses cacheable 512 px Civitai thumbnails across both
+  layouts, lazily decodes them, and contains each card's layout and paint
+  work. Missing previews use a local model-family mark, with no additional
+  image request. Grid cards and table rows carry the same kind badge, and
+  mature entries use an explicit **18+ NSFW** label. The detail drawer repeats
+  those classifications and surfaces available description, tags, license,
+  source, format, and popularity metadata. The catalog renders **SIZE vs
+  FETCH** honestly, with the primary weight label named for the actual kind
+  instead of assuming every entry is a checkpoint. With several
+  hosts connected, Pull asks which host should store the model, and each
+  host's installed-model inventory refreshes when its pull completes. The
+  Installed segment merges every ready host with per-host badges and routes its
+  model actions to the host that owns the row. Primary model **weights** are
+  labeled separately from the larger footprint **with shared runtime** (text
+  encoders and VAEs), so shared dependencies are not mistaken for checkpoint
+  size. Curated manifest variants take precedence over ambiguous
+  multi-checkpoint Hugging Face repositories, preventing a whole repository
+  from being presented as one oversized pull. Live Hugging Face LoRA
+  collections likewise select one runnable adapter variant instead of summing
+  mutually exclusive adapters and fused checkpoints. A host that accepts a
+  pull without returning any queued job is reported as an error. The
+  sequence and video Create empty states deep-link straight to the video
+  catalog.
+- **Sequences** (inside Create) — multi-clip video is a setting, not a place:
+  switch the inspector's **Output** control to **Sequence** (File → New
+  Sequence and the ⌘K palette land there too) and the composer becomes a clip
+  rail. Clip pills carry per-clip prompts and frame counts (validated `8n+1`,
+  defaulted from the selected model), and the seam pills between them name
+  each transition in words — **Smooth**, **Cut**, or **Fade 8f** (zero-tail
+  joins say **Join**) — with a click opening the seam editor's teaching
+  rows and fade-length stepper. A live fits/duration forecast runs against
+  `/api/capabilities/chain-limits`, TOML import/export lives under File tools,
+  and running sequence jobs appear in the same activity strip as prints with
+  watch and cancel. A finished sequence leaves the strip: its video lands on
+  the Create canvas with **Edit sequence** and **Show in library**, its print
+  is in the Library, and its job record is in **Library ▸ History ▸
+  Sequences**. Editing a finished sequence reloads its clips onto
+  the rail, marks which clips stay cached versus re-render as you change
+  things, and **Update sequence** re-renders only from the earliest changed
+  clip — changing a transition type or a fade length re-stitches with no
+  re-render at all. From a sequence print in the Library, **Edit sequence**
+  re-enters the original job with its cached clips and **Duplicate as new**
+  starts a fresh sequence from the recorded clips. The picker shows
+  sequence-capable video models from every connected
+  host (choosing Sequence auto-picks one and remembers your single-mode model;
+  with none installed the bench deep-links to Discover with Video + Models
+  filters), and limits, creation, events, previews, and job actions stay
+  routed to the model's host. Job and action failures stay visible inline.
+- **History** (the Runs + Prompts + Sequences drawer inside Library) — a fast,
+  searchable list of past prompts from every ready host; ↩ refills the
+  composer, while Up/Down recalls the same merged history inline. The
+  **Sequences** tab is the one place durable sequence jobs are listed: open,
+  edit, resume, or delete a job, jump to the print it produced, and run the
+  host-scoped **Clear inactive** and **Clean up disk** maintenance that used to
+  sit in the Create composer. It renders the 200 newest jobs and says so when
+  there are more. Web has the same drawer at `?panel=history`.
+- **RunPod** (inside Machines) — secure account setup, balance and live spend, GPU and
+  datacenter discovery, pod launch/lifecycle/connection, and persistent network
+  volume create/select/rename/grow/delete. A selected volume is remembered,
+  forces Secure Cloud in its datacenter, replaces the ordinary workspace disk,
+  and cannot be deleted while attached to a pod. Because RunPod cannot stop a
+  network-volume Pod, the app hides Start/Stop for those rows and explains that
+  deleting the compute instance preserves `/workspace` on the volume. Logs use
+  a supported handoff to the RunPod console rather than a nonexistent REST
+  endpoint. Production network volumes accept 10–3999 GB; the form and native
+  validation enforce that live bound before launch. Region selectors show both
+  the geographic location and RunPod ID, while the volume form limits choices
+  to datacenters that currently support persistent volumes. While Create is
+  developing on a connected running pod, its activity strip shows the same
+  live accrued-cost and hourly-rate meter as Machines.
+- **Queues** (inside each machine) — running and waiting jobs, pause/resume,
+  cancellation, and queue capacity live with the host that owns them. The old
+  standalone `/jobs` URL redirects to Machines.
+- **Settings** — a single-column preferences workspace. Appearance
+  (the website-aligned Mold palette by default or the original Safelight,
+  each with System/Dark/Light; media never inverts), Updates, and About sit up
+  top; a **Hosts** link jumps to the **Machines** workspace, where host,
+  API-key, and network-discovery management now live. The deeper controls
+  collapse into accordion sections: Performance (the `MOLD_*` engine knobs as
+  real controls, applied on engine restart), Generation defaults, a Prompt
+  expansion form, Accounts & tokens (Hugging Face / Civitai keys in an
+  owner-only local file under the app's data directory — no Keychain prompts —
+  exported to the engine as `HF_TOKEN`/`CIVITAI_TOKEN`), Profiles (switch or
+  create), and Advanced — every remaining `/api/config` row with its provenance
+  tag (⌂ db / ⛁ file / ⚿ env); environment-overridden rows are locked with the
+  variable that owns them.
+  About credits core contributors James Brink and Jeffrey Dilley in both the
+  Settings workspace and the native app menu.
+- **Command palette** — **Cmd/Ctrl+K** for navigation, actions, model search, and
+  prompt-history search in one field.
+- **Native desktop integration** — platform menus and shortcuts, Linux native
+  window decorations, macOS overlay chrome, and background notifications on
+  generation, chain, and pull completion. macOS uses UserNotifications so a
+  signed release inherits Mold's bundle identity and app icon.
+
+## Updates
+
+This section describes Mold's in-app desktop updater. Automatic signed desktop
+updates are currently macOS-only; Linux Nix/AppImage builds report updates as
+unsupported and are replaced manually. The iPhone app updates through
+TestFlight after mobile-relevant `main` changes pass iOS CI, App Store Connect
+reports the build `VALID`, and internal tester access is verified.
+
+Signed desktop builds keep update checks separate from installation. Mold makes
+a best-effort check after the app opens, and **Mold → Check for Updates…** plus
+**Settings → Updates → Check for updates** run the same check manually. A
+check only reports what is available: Mold does not download, install, or
+restart until you explicitly choose **Update and restart**.
+
+Choose the release stream in **Settings → Updates**:
+
+- **Stable** (default) follows tagged, production releases.
+- **Nightly** follows signed and notarized builds from desktop-relevant commits
+  on `main`, after both desktop frontend and Rust CI gates pass. Nightlies expose
+  changes sooner and may contain regressions.
+
+Both channels use public, HTTPS-hosted manifests:
+
+- [Stable manifest](https://github.com/utensils/mold/releases/latest/download/mold-desktop-stable.json)
+- [Nightly manifest](https://github.com/utensils/mold/releases/download/latest/mold-desktop-nightly.json)
+
+Startup checks are non-destructive. When an update is available, Mold shows a
+persistent banner in the app; if Mold is backgrounded it also sends a native
+notification. Download and installation begin only after you choose **Update
+and restart**.
+
+Tauri's updater signature check is mandatory. Before the installed app is
+changed, the complete archive passes Minisign verification against Mold's
+embedded public key and is fully extracted into temporary storage. Mold rejects
+unsafe paths and extra app bundles, binds the bundle identifier and version to
+the manifest, runs strict Apple code-signature verification and a Gatekeeper
+assessment, validates the currently running bundle, rejects DMG or translocated
+launches, and proves the install directory can be replaced. Downloads stop
+cleanly after 15 minutes.
+
+Only after every preflight check succeeds does Mold use macOS's atomic bundle
+exchange and restart. Mold does not run a post-launch health watchdog or
+roll back after a few seconds: the update either verifies and installs, or it
+fails before installation and the running version remains in place.
+
+Switching from Nightly to Stable changes which manifest Mold checks, but never
+silently downgrades the installed app. If your nightly version is newer than the
+latest stable version, Mold reports Stable as current until a newer tagged
+release is published.
+
+### Keyboard map
+
+| Shortcut            | Action                                          |
+| ------------------- | ----------------------------------------------- |
+| Cmd/Ctrl+1–4, comma | Create / Library / Models / Machines / Settings |
+| Cmd/Ctrl+K          | Command palette                                 |
+| Cmd/Ctrl+N          | New generation (clear composer, focus)          |
+| Cmd/Ctrl+Enter      | Generate                                        |
+| Cmd/Ctrl+E          | Expand prompt                                   |
+| Cmd/Ctrl+R          | Randomize seed                                  |
+| Cmd/Ctrl+.          | Cancel the running job                          |
+| Cmd/Ctrl+\          | Toggle sidebar                                  |
+| Space               | Quick Look in Library                           |
+| ←/→, ⌫              | Library navigate / delete                       |
+| Shift+Cmd/Ctrl+C    | Copy seed (lightbox)                            |
+| Cmd/Ctrl+0 / + / −  | Interface size reset/larger/smaller             |
+
+Interface scaling applies to the complete app, including fixed overlays and
+right-click menus. Choose 80–130% from **Settings → Appearance & app → Interface size**, or
+use the View menu and keyboard shortcuts. The selected level is restored on
+the next launch.
+
+Appearance offers the Mold Studio theme families — Mold and Safelight — in
+System, Light, or Dark mode. New iPhone installs start with Safelight and System;
+existing saved choices are preserved. All combinations keep text and interactive boundaries at WCAG AA
+contrast; an empty generation canvas follows the selected chrome, while actual
+generated media remains on a color-stable viewing surface.
+
+## Generation templates
+
+Save the current Create form as a named, recallable preset. Open the
+**Templates** panel below the LoRA stack, give the current settings a name, and
+it is stored as a template you can load, rename, or delete later. Loading a
+template restores every parameter — model, prompt, dimensions, steps, guidance,
+scheduler, LoRA stack, and the rest — in one click.
+
+Templates capture _parameters_, not media: source, mask, and control images
+(and LTX-2 source video / keyframes) are referenced but never stored, so after
+loading a template that used them the app reminds you to re-select the files.
+If the template's model isn't installed you still get its settings, with a
+prompt to pull the model.
+
+Templates are stored locally in the app and never shared with the browser SPA
+or synced to the server. Desktop and iPhone maintain separate device-local
+template libraries; a template saved on one does not appear automatically on
+the other.
+
+## Device placement
+
+**Settings → Advanced → Device placement** saves a per-model default for _where_
+a model's components run. Pick an installed model, then set its **Text
+encoders** — the Tier-1 group knob covering T5, CLIP, and Qwen encoders — to
+**Auto**, **CPU**, or a specific **GPU**. For Tier-2 families (FLUX, Flux.2,
+Z-Image, Qwen-Image) an **Advanced** disclosure exposes per-component overrides
+for the transformer, VAE, and each text encoder; any encoder can also be left to
+follow the group knob.
+
+**Save as default** persists the choice for that model and **Clear** removes it.
+Placement is applied the next time the model loads, so save it before you
+generate. GPU choices come from the connected engine's live device list.
+
+This is the desktop surface for the same mechanism the CLI's `--device-*` flags
+and `MOLD_PLACE_*` variables drive — see
+[Configuration → Per-component device placement](./configuration.md#per-component-device-placement)
+for the full component list and semantics.
+
+## How it connects
+
+The app talks to a `mold-ai-server` over localhost HTTP + SSE using the same
+wire types as the CLI and web UI:
+
+- **Built-in engine and LAN server** — embeds the server in-process and runs on
+  Metal on macOS or CUDA on Linux, so no separate `mold serve` is required. It
+  listens on port 7680, advertises itself over mDNS, and is always the app's
+  own engine — **This device** in the host list. The **Machines** workspace
+  exposes the persistent per-device API
+  key that another Mold client needs to connect. If an unrelated process owns
+  7680, Mold uses and advertises an ephemeral port instead.
+- **Existing server** — auto-detects a running `mold serve` on
+  `localhost:7680`.
+- **Machines** — remote GPU boxes (e.g. a Linux CUDA machine for LTX-2) are
+  added in the **Machines** workspace: an **Add host** row with Test connection, a
+  **Connected** list, **Remembered** hosts for one-click reconnect (each with
+  its own API key, stored in an owner-only file under the app's data
+  directory — never the macOS Keychain, so connecting never triggers Keychain
+  prompts), and an **On your network** list of discovered servers. A bare
+  hostname is enough: `hal9000` expands to `http://hal9000:7680`. One
+  physical server is one entry: hosts are deduplicated by the server's stable
+  instance id, so a box reached by hostname, mDNS name, and IP address
+  collapses into a single row whose name follows the server's hostname unless
+  you rename it. There is no separate remote "mode" — installs that
+  previously used a remote primary migrate automatically: the old primary
+  becomes a connected host, keeps its API key, and stays the generation
+  target until you change it. The network list uses the operating
+  system's native DNS-SD browser on macOS, so advertised `_mold._tcp` services
+  share the same cache and interface handling as Finder and `dns-sd`.
+- **Generation controls** — the Size block quick-selects common, per-family
+  model-native resolutions (with manual width/height for anything else) and a
+  live aspect-ratio/orientation diagram; Seed is an explicit
+  **Random | Fixed** toggle with one-click "lock last seed"; the model picker
+  marks each model's source (Hugging Face / Civitai / local) and ends in
+  **Browse all models →** straight into the catalog, installed models first;
+  the VRAM badge states plainly what fits ("VRAM · fits — est. 2.3 GB of
+  64.0 GB").
+- **Upscaling** — pick a Real-ESRGAN model in the Print panel to upscale every
+  print as it develops (the engine pulls the model on first use and retains
+  both the original and `-upscaled` result), or
+  right-click any Library image → **Upscale**; the result lands in this Mac's
+  Library. **Reuse settings** always restores the generation canvas, not the
+  upscaled file's physical dimensions.
+- **Queue (in Machines)** — a queue console for every connected host: the full
+  server-side queue (other clients' jobs included), live thumbnails and step
+  progress for this app's own jobs, per-job cancel, drag-to-reorder
+  (`PATCH /api/queue/:id` with a new position), **Pause/Resume** of a
+  host's queue (the running job finishes; nothing new starts), a two-step
+  **Cancel all**, and a "Finished this session" list with one-click reuse.
+  Reorder, Pause, and Cancel all are feature-detected via `/api/capabilities`
+  (`queue.can_reorder` gates reorder), so older servers simply hide the
+  controls. The same queue mirrors as an activity strip on Create.
+- **History (in Library)** — three lenses: **Runs** (every finished generation
+  with its thumbnail, model, size, seed, and step count — click to reuse the
+  full settings including the seed), **Prompts** (the raw prompt log,
+  searchable, for prompts whose outputs are gone), and **Sequences** (every
+  durable sequence job on every connected host, with open / edit / resume /
+  delete, a jump to the print it produced, and the host-scoped **Clear
+  inactive** and **Clean up disk** maintenance). The tab is in the URL, so
+  `?panel=history&tab=sequences` opens straight onto it.
+- **Remote prints saved locally** — generations from remote hosts and RunPod
+  are also written into this Mac's output directory (Settings → App → "Save
+  remote prints locally", on by default), with embedded metadata intact, so
+  your local Library stays the complete record even when the GPU lives
+  elsewhere. The Library's right-click menu adds **Save to this Mac** for
+  pulling any older remote print down on demand.
+- **Several hosts at once** — alongside this device, any number of remote
+  hosts can be live simultaneously (**Add host** in the Machines workspace, or
+  the **+** next to a detected server in Machines). With more than one live
+  host, the Create inspector grows a
+  **Host** selector: pick one explicitly, leave it on **Auto** to route
+  each batch to the least-busy host by live queue depth, or choose **Most
+  capable** to always target the strongest GPU (CUDA over Metal, then most
+  VRAM, then shallowest queue). Both automatic modes prefer hosts that
+  already have the selected model installed, and the model picker lists
+  every connected host's models — one that only lives on a remote host is
+  tagged with the host that has it, and routing there just works. Jobs
+  stream progress from — and cancel against — the host they queued on, so a
+  long LTX-2 render on a CUDA box never blocks quick local prints. Host
+  connections are remembered and restored on the next launch.
+
+  The Create workspace waits for those remembered hosts and their model
+  inventories before deciding the machine is empty. The “pull your first
+  model” screen appears only when every connected host reports zero installed
+  generation models; a remote-only model is selected and routed without a
+  local download.
+
+- **Host detail** — click a host in the Machines workspace to open its detail view:
+  live GPU, CPU, and RAM telemetry, disk usage for the filesystem holding its
+  models, every GPU's utilization, VRAM and lifecycle state, current queue
+  state, active model-download progress, and a freshly fetched inventory of
+  the models installed on that host. Each GPU can be enabled or disabled from
+  host detail. This device also exposes the same controls under **Settings →
+  Advanced**. A busy disable drains its current stage before the owner thread
+  exits; enabling starts a fresh owner thread.
+- **Launch reconnect** — every remembered host is attempted immediately on
+  every app launch, in parallel with This Mac. An unreachable host stays in
+  the Machines workspace as an errored row and periodic polling lets it self-heal.
+
+## Development
+
+Run inside `nix develop` (the devshell wires up Metal or CUDA, Bun, Tauri, and
+Linux WebKitGTK/GStreamer dependencies):
+
+```bash
+desktop-dev        # Tauri app with hot reload (Vite on :1430)
+desktop-build      # build Mold.app, a Linux AppImage, or the native NixOS package
+desktop-release    # signed + notarized + stapled app and DMG, then verify
+desktop-check      # CI gate: rustfmt, clippy, vue-tsc, prettier
+desktop-test       # cargo test (CPU) + vitest
+desktop-ui         # frontend-only Vite server (pair with a running `serve`)
+frontend-bun-lock  # regenerate the repo-root bun.lock and bun.nix
+ios-dev            # iPhone app with Tauri hot reload (Vite on :1431)
+ios-run            # production-mode run on an iPhone or simulator
+ios-check          # Rust check for the Apple Silicon simulator target
+ios-build          # archive/export for App Store Connect
+```
+
+On Linux, `nix build .#mold-desktop` builds the sm_89 native package,
+`nix build .#mold-desktop-sm86` targets RTX 3090/A40, and
+`nix build .#mold-desktop-sm120` targets RTX 50-series. `CUDA_COMPUTE_CAP`
+controls local dev/AppImage compilation. `desktop-release` remains the macOS
+sign/notarize path and intentionally exits on Linux.
+
+The Rust crate under `desktop/src-tauri` is its own cargo root (excluded from
+the workspace); the frontend lives in `desktop/src`. CI runs the `desktop-check`
+and `desktop-test` gates via `.github/workflows/desktop.yml`.
+
+The separate remote-only iOS crate lives under `apps/mobile/src-tauri`; its
+shared frontend entry is `desktop/src/mobile`. Mobile CI runs through
+`.github/workflows/ios.yml`. See the repository's
+[`apps/mobile/README.md`](https://github.com/utensils/mold/blob/main/apps/mobile/README.md)
+for native setup, simulator validation, icon guards, and TestFlight maintenance.
+
+## Signed distribution
+
+`desktop-release` is the release-grade local path. It requires
+`.secrets/signing.env` (gitignored) with `APPLE_SIGNING_IDENTITY` and App Store
+Connect API credentials (`APPLE_API_ISSUER`, `APPLE_API_KEY`, and
+`APPLE_API_KEY_PATH`). The command builds the Metal-enabled app and DMG, waits
+for Apple notarization, staples the ticket, then verifies the hardened-runtime
+signature, entitlements, Gatekeeper acceptance, and staple on both artifacts.
+
+CI runs the same signed distribution job from
+`.github/workflows/desktop-distribution.yml`. Tagged releases publish the Stable
+DMG, updater archive, signature, and `mold-desktop-stable.json`; desktop-relevant
+commits on `main` publish their signed Nightly counterparts to the rolling
+`latest` prerelease only after desktop CI passes. Both publication paths verify
+the archived app and updater signature against the exact public key embedded in
+Mold, then prove that the public manifest points at an anonymously downloadable
+payload before moving the channel pointer. Nightly publication prunes only old
+desktop assets after that verification and retains ten generations; unrelated
+CLI assets and the current manifest target are never selected.
+
+Repository secrets hold the exported Developer ID certificate, App Store
+Connect key, and the Tauri updater credentials `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Never print or commit the updater private
+key. Keep a controlled offline backup: losing it prevents already installed
+copies from trusting future updates. Key rotation must be staged by first
+shipping the replacement public key in an update signed with the existing key.
+Runner-only key material is written to temporary paths, and the temporary
+signing keychain is removed even if the build fails.

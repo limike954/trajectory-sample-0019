@@ -1,0 +1,107 @@
+name: iOS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      [
+        "apps/mobile/**",
+        "studio/**",
+        "ui/**",
+        "package.json",
+        "bun.lock",
+        "bun.nix",
+        "desktop/src/mobile/**",
+        "desktop/src/components/**",
+        "desktop/src/lib/**",
+        "desktop/src/stores/**",
+        "desktop/src/styles/**",
+        "desktop/src/assets/**",
+        "desktop/package.json",
+        "desktop/icon-master.png",
+        "desktop/vite.mobile.config.ts",
+        "desktop/index.mobile.html",
+        "scripts/ios.sh",
+        "scripts/generate-ios-icons.sh",
+        "scripts/tests/ios-release-assets.sh",
+        "scripts/tests/ios-testflight-distribution.sh",
+        "scripts/ios-sim.sh",
+        "scripts/tests/ios-sim-pick.sh",
+        "scripts/ensure-testflight-tester.rb",
+        "scripts/wait-for-testflight.rb",
+        "flake.nix",
+        ".github/workflows/ios.yml",
+        ".github/workflows/testflight-ios.yml",
+      ]
+  pull_request:
+    paths:
+      [
+        "apps/mobile/**",
+        "studio/**",
+        "ui/**",
+        "package.json",
+        "bun.lock",
+        "bun.nix",
+        "desktop/src/mobile/**",
+        "desktop/src/components/**",
+        "desktop/src/lib/**",
+        "desktop/src/stores/**",
+        "desktop/src/styles/**",
+        "desktop/src/assets/**",
+        "desktop/package.json",
+        "desktop/icon-master.png",
+        "desktop/vite.mobile.config.ts",
+        "desktop/index.mobile.html",
+        "scripts/ios.sh",
+        "scripts/generate-ios-icons.sh",
+        "scripts/tests/ios-release-assets.sh",
+        "scripts/tests/ios-testflight-distribution.sh",
+        "scripts/ios-sim.sh",
+        "scripts/tests/ios-sim-pick.sh",
+        "scripts/ensure-testflight-tester.rb",
+        "scripts/wait-for-testflight.rb",
+        "flake.nix",
+        ".github/workflows/ios.yml",
+        ".github/workflows/testflight-ios.yml",
+      ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Mobile frontend
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v6
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+        working-directory: .
+      - run: ../scripts/tests/ios-release-assets.sh
+      - run: ../scripts/tests/ios-testflight-distribution.sh
+      - run: ../scripts/tests/ios-sim-pick.sh
+      - run: bun run test
+      - run: bun run fmt:check
+
+  simulator-rust:
+    name: iOS simulator Rust
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: apps/mobile/src-tauri
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+          components: rustfmt,clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/mobile/src-tauri
+      - run: cargo fmt -- --check
+      - run: cargo check --target aarch64-apple-ios-sim
+      - run: cargo clippy --target aarch64-apple-ios-sim -- -D warnings

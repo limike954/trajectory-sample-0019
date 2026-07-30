@@ -1,0 +1,1247 @@
+//! Schema migration framework for the gallery metadata DB.
+//!
+//! Each migration is applied in order inside its own transaction. The
+//! current schema version is tracked via SQLite's built-in `PRAGMA
+//! user_version` so we don't need a sidecar table.
+//!
+//! Migrations are one-way (no `down` step): if you need to walk back, write
+//! a forward-only migration that undoes the change.
+//!
+//! ## Two kinds of migration
+//!
+//! Most migrations are pure DDL — a string of SQL statements. Some need
+//! programmatic rewrites of existing rows (e.g. v2 canonicalizes
+//! `output_dir` values written under raw paths by the v0.8.x release).
+//! The [`MigrationKind`] enum covers both.
+//!
+//! ## Adding a new migration
+//!
+//! Append a new entry to [`MIGRATIONS`] with the next sequential version.
+//! Example DDL-only migration:
+//!
+//! ```ignore
+//! Migration {
+//!     version: 3,
+//!     kind: MigrationKind::Sql(r#"
+//!         ALTER TABLE generations ADD COLUMN controlnet_model TEXT;
+//!         ALTER TABLE generations ADD COLUMN controlnet_scale REAL;
+//!     "#),
+//! },
+//! ```
+
+use anyhow::{bail, Result};
+use rusqlite::{Connection, Transaction};
+
+use crate::path::canonical_dir_string;
+
+/// What a migration does. SQL migrations are applied by
+/// [`Connection::execute_batch`]; Rust migrations receive the active
+/// transaction so they can both read + rewrite existing rows in place.
+pub(crate) enum MigrationKind {
+    Sql(&'static str),
+    Rust(fn(&Transaction<'_>) -> Result<()>),
+}
+
+/// A single forward-only migration.
+pub(crate) struct Migration {
+    pub version: i64,
+    pub kind: MigrationKind,
+}
+
+/// The initial schema — what v0.8.x shipped. Kept as a single block so a
+/// fresh DB needs only one transaction to become a v1 DB.
+const V1_INITIAL_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS generations (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    filename           TEXT    NOT NULL,
+    output_dir         TEXT    NOT NULL,
+    created_at_ms      INTEGER NOT NULL,
+    file_mtime_ms      INTEGER,
+    file_size_bytes    INTEGER,
+
+    format             TEXT    NOT NULL,
+
+    model              TEXT    NOT NULL,
+    prompt             TEXT    NOT NULL DEFAULT '',
+    negative_prompt    TEXT,
+    original_prompt    TEXT,
+    seed               INTEGER NOT NULL DEFAULT 0,
+    steps              INTEGER NOT NULL DEFAULT 0,
+    guidance           REAL    NOT NULL DEFAULT 0.0,
+    width              INTEGER NOT NULL DEFAULT 0,
+    height             INTEGER NOT NULL DEFAULT 0,
+    strength           REAL,
+    scheduler          TEXT,
+    lora               TEXT,
+    lora_scale         REAL,
+    frames             INTEGER,
+    fps                INTEGER,
+    metadata_version   TEXT    NOT NULL DEFAULT '',
+
+    generation_time_ms INTEGER,
+    backend            TEXT,
+    hostname           TEXT,
+    source             TEXT    NOT NULL DEFAULT 'unknown',
+    metadata_synthetic INTEGER NOT NULL DEFAULT 0,
+
+    UNIQUE(output_dir, filename)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gen_created_at ON generations(created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_gen_mtime      ON generations(file_mtime_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_gen_model      ON generations(model);
+CREATE INDEX IF NOT EXISTS idx_gen_format     ON generations(format);
+CREATE INDEX IF NOT EXISTS idx_gen_filename   ON generations(filename);
+CREATE INDEX IF NOT EXISTS idx_gen_output_dir ON generations(output_dir);
+"#;
+
+/// v3 → add the global KV `settings` table. Used for TUI + user-preference
+/// state that previously lived in `tui-session.json` and the user-facing
+/// portions of `config.toml`.
+const V3_SETTINGS_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS settings (
+    key           TEXT PRIMARY KEY,
+    value         TEXT NOT NULL,
+    value_type    TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
+/// v4 → add the per-model preferences table. One row per resolved model
+/// tag; every column is nullable because a fresh install has nothing to
+/// remember yet.
+const V4_MODEL_PREFS_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS model_prefs (
+    model           TEXT PRIMARY KEY,
+    width           INTEGER,
+    height          INTEGER,
+    steps           INTEGER,
+    guidance        REAL,
+    scheduler       TEXT,
+    seed_mode       TEXT,
+    batch           INTEGER,
+    format          TEXT,
+    lora_path       TEXT,
+    lora_scale      REAL,
+    expand          INTEGER,
+    offload         INTEGER,
+    strength        REAL,
+    control_scale   REAL,
+    frames          INTEGER,
+    fps             INTEGER,
+    last_prompt     TEXT,
+    last_negative   TEXT,
+    updated_at_ms   INTEGER NOT NULL
+);
+"#;
+
+/// v5 → prompt history. Replaces `prompt-history.jsonl`; bounded-size via
+/// the caller-driven `trim_to()` API.
+const V5_PROMPT_HISTORY_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS prompt_history (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    prompt        TEXT NOT NULL,
+    negative      TEXT,
+    model         TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_prompt_hist_created
+    ON prompt_history(created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_prompt_hist_model
+    ON prompt_history(model);
+"#;
+
+/// v6 → add a `profile` column to `settings` and `model_prefs` so the
+/// same DB can host multiple independent user preference sets (`default`,
+/// `dev`, `portrait`, …). All v5 rows land under `profile = 'default'`
+/// so existing installs keep working untouched.
+///
+/// SQLite can't change a PK in-place, so each table is recreated and the
+/// data is copied. Both steps run in the same v6 transaction — a crash
+/// mid-migration leaves the DB at v5.
+const V6_PROFILE_SCOPING: &str = r#"
+CREATE TABLE settings_v6 (
+    profile       TEXT NOT NULL DEFAULT 'default',
+    key           TEXT NOT NULL,
+    value         TEXT NOT NULL,
+    value_type    TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (profile, key)
+);
+INSERT INTO settings_v6 (profile, key, value, value_type, updated_at_ms)
+    SELECT 'default', key, value, value_type, updated_at_ms FROM settings;
+DROP TABLE settings;
+ALTER TABLE settings_v6 RENAME TO settings;
+
+CREATE TABLE model_prefs_v6 (
+    profile         TEXT NOT NULL DEFAULT 'default',
+    model           TEXT NOT NULL,
+    width           INTEGER,
+    height          INTEGER,
+    steps           INTEGER,
+    guidance        REAL,
+    scheduler       TEXT,
+    seed_mode       TEXT,
+    batch           INTEGER,
+    format          TEXT,
+    lora_path       TEXT,
+    lora_scale      REAL,
+    expand          INTEGER,
+    offload         INTEGER,
+    strength        REAL,
+    control_scale   REAL,
+    frames          INTEGER,
+    fps             INTEGER,
+    last_prompt     TEXT,
+    last_negative   TEXT,
+    updated_at_ms   INTEGER NOT NULL,
+    PRIMARY KEY (profile, model)
+);
+INSERT INTO model_prefs_v6
+    SELECT 'default', model, width, height, steps, guidance, scheduler, seed_mode,
+           batch, format, lora_path, lora_scale, expand, offload, strength,
+           control_scale, frames, fps, last_prompt, last_negative, updated_at_ms
+    FROM model_prefs;
+DROP TABLE model_prefs;
+ALTER TABLE model_prefs_v6 RENAME TO model_prefs;
+"#;
+
+/// v7 → add the `catalog` table for the model-catalog expansion, plus a
+/// companion `catalog_fts` FTS5 virtual table for full-text search over
+/// `name`, `author`, `description`, and `tags`. Six covering indexes are
+/// added to support the most common browse/sort patterns.
+const V7_CATALOG_TABLE: &str = r#"
+CREATE TABLE catalog (
+    id              TEXT PRIMARY KEY,
+    source          TEXT NOT NULL,
+    source_id       TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    author          TEXT,
+    family          TEXT NOT NULL,
+    family_role     TEXT NOT NULL,
+    sub_family      TEXT,
+    modality        TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    file_format     TEXT NOT NULL,
+    bundling        TEXT NOT NULL,
+    size_bytes      INTEGER,
+    download_count  INTEGER NOT NULL DEFAULT 0,
+    rating          REAL,
+    likes           INTEGER NOT NULL DEFAULT 0,
+    nsfw            INTEGER NOT NULL DEFAULT 0,
+    thumbnail_url   TEXT,
+    description     TEXT,
+    license         TEXT,
+    license_flags   TEXT,
+    tags            TEXT,
+    companions      TEXT,
+    download_recipe TEXT NOT NULL,
+    supported    INTEGER NOT NULL,
+    created_at      INTEGER,
+    updated_at      INTEGER,
+    added_at        INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (source, source_id)
+);
+
+CREATE INDEX idx_catalog_family    ON catalog(family, family_role);
+CREATE INDEX idx_catalog_modality  ON catalog(modality);
+CREATE INDEX idx_catalog_downloads ON catalog(download_count DESC);
+CREATE INDEX idx_catalog_updated   ON catalog(updated_at DESC);
+CREATE INDEX idx_catalog_rating    ON catalog(rating DESC);
+CREATE INDEX idx_catalog_supported ON catalog(supported);
+
+CREATE VIRTUAL TABLE catalog_fts USING fts5(
+    name,
+    author,
+    description,
+    tags,
+    content='catalog',
+    content_rowid='rowid'
+);
+"#;
+
+/// v8 → add `trained_words` to `catalog`. Civitai LoRA versions advertise
+/// trigger phrases (`trainedWords` on `/api/v1/models`); the web UI surfaces
+/// them as click-to-insert chips next to the LoRA picker. Stored as a JSON
+/// array of strings to avoid a separate side table for what is typically
+/// 0–8 short tokens per LoRA. Default `'[]'` keeps pre-v8 rows parseable
+/// without a backfill pass.
+const V8_CATALOG_TRAINED_WORDS: &str = r#"
+ALTER TABLE catalog ADD COLUMN trained_words TEXT NOT NULL DEFAULT '[]';
+"#;
+
+/// v9 → drop the bulk-scrape catalog. The SPA, CLI, and server all
+/// read from live HF + Civitai now (with sidecars next to each
+/// installed file as the source of truth for "downloaded"). The
+/// catalog DB and its FTS5 sidekick haven't been on the read path
+/// for several releases; v9 reclaims the space.
+const V9_DROP_CATALOG: &str = r#"
+DROP TABLE IF EXISTS catalog_fts;
+DROP TABLE IF EXISTS catalog;
+"#;
+
+/// v10 → persist the full `mold:parameters` JSON next to the indexed
+/// compatibility columns. Newer generate controls should round-trip through
+/// gallery Recreate without adding one SQLite column per option.
+const V10_GENERATION_METADATA_JSON: &str = r#"
+ALTER TABLE generations ADD COLUMN metadata_json TEXT;
+"#;
+
+/// v11 → durable chain-job index. The manifest in each job directory is
+/// the portable source of truth; these tables provide queryable state and
+/// startup reconciliation scans.
+const V11_CHAIN_JOBS: &str = r#"
+CREATE TABLE chain_jobs (
+    id            TEXT PRIMARY KEY,
+    state         TEXT NOT NULL,
+    model         TEXT NOT NULL,
+    request_json  TEXT NOT NULL,
+    job_dir       TEXT NOT NULL,
+    stage_count   INTEGER NOT NULL,
+    current_stage INTEGER NOT NULL DEFAULT 0,
+    error         TEXT,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    finalized_at  INTEGER
+);
+
+CREATE TABLE chain_job_stages (
+    job_id             TEXT NOT NULL REFERENCES chain_jobs(id) ON DELETE CASCADE,
+    stage_idx          INTEGER NOT NULL,
+    state              TEXT NOT NULL,
+    seed               INTEGER NOT NULL,
+    frames_emitted     INTEGER,
+    generation_time_ms INTEGER,
+    segment_rel_path   TEXT,
+    error              TEXT,
+    updated_at         INTEGER NOT NULL,
+    PRIMARY KEY (job_id, stage_idx)
+);
+"#;
+
+/// v12 → machine-wide desired device enablement. This table is deliberately
+/// not profile-scoped: hardware administration applies to the whole server.
+/// Missing rows mean enabled-by-default, so merely discovering a device never
+/// writes to the database.
+const V12_DEVICE_PREFERENCES: &str = r#"
+CREATE TABLE device_preferences (
+    device_id       TEXT PRIMARY KEY,
+    desired_enabled INTEGER NOT NULL CHECK (desired_enabled IN (0, 1)),
+    updated_at      INTEGER NOT NULL
+);
+"#;
+
+/// v13 → learned scheduler timing and memory observations.
+const V13_SCHEDULER_ESTIMATES: &str = r#"
+CREATE TABLE scheduler_estimates (
+    estimate_key                 TEXT PRIMARY KEY,
+    device_class                TEXT NOT NULL,
+    model_fingerprint           TEXT NOT NULL,
+    work_kind                   TEXT NOT NULL,
+    shape_bucket                TEXT NOT NULL,
+    execution_fingerprint       TEXT NOT NULL,
+    sample_count                INTEGER NOT NULL,
+    ewma_total_ms               REAL NOT NULL,
+    ewma_load_ms                REAL,
+    vram_high_water_bytes       INTEGER,
+    host_high_water_bytes       INTEGER,
+    last_observed_at            INTEGER NOT NULL
+);
+CREATE INDEX idx_scheduler_estimates_last_observed
+ON scheduler_estimates(last_observed_at);
+"#;
+
+/// v14 → semantic model families, phase timing, and explicit outcomes.
+///
+/// Existing v13 rows remain valid: scheduler lookup explicitly probes the
+/// empty-family exact identity before using v14 semantic-family normalization.
+const V14_SCHEDULER_ESTIMATE_EVIDENCE: &str = r#"
+ALTER TABLE scheduler_estimates ADD COLUMN model_family TEXT NOT NULL DEFAULT '';
+ALTER TABLE scheduler_estimates ADD COLUMN ewma_warm_reload_ms REAL;
+ALTER TABLE scheduler_estimates ADD COLUMN ewma_prompt_encode_ms REAL;
+ALTER TABLE scheduler_estimates ADD COLUMN ewma_denoise_ms REAL;
+ALTER TABLE scheduler_estimates ADD COLUMN ewma_vae_ms REAL;
+ALTER TABLE scheduler_estimates ADD COLUMN ewma_upscale_ms REAL;
+ALTER TABLE scheduler_estimates ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scheduler_estimates ADD COLUMN invalidated_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scheduler_estimates ADD COLUMN last_outcome TEXT NOT NULL DEFAULT 'success';
+ALTER TABLE scheduler_estimates ADD COLUMN last_fallback_reason TEXT;
+ALTER TABLE scheduler_estimates ADD COLUMN last_invalidated_plan_reason TEXT;
+"#;
+
+/// v15 → setup-independent scheduler runtime evidence.
+///
+/// NULL preserves the exact v13/v14 fallback until a successful observation
+/// records total minus the setup disposition that actually occurred.
+const V15_SCHEDULER_ESTIMATE_RUNTIME: &str = r#"
+ALTER TABLE scheduler_estimates ADD COLUMN ewma_runtime_ms REAL;
+"#;
+
+/// Ordered list of schema migrations. Version numbers must be strictly
+/// increasing — [`apply_pending`] validates this at startup.
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        kind: MigrationKind::Sql(V1_INITIAL_SCHEMA),
+    },
+    Migration {
+        version: 2,
+        kind: MigrationKind::Rust(canonicalize_existing_output_dirs),
+    },
+    Migration {
+        version: 3,
+        kind: MigrationKind::Sql(V3_SETTINGS_TABLE),
+    },
+    Migration {
+        version: 4,
+        kind: MigrationKind::Sql(V4_MODEL_PREFS_TABLE),
+    },
+    Migration {
+        version: 5,
+        kind: MigrationKind::Sql(V5_PROMPT_HISTORY_TABLE),
+    },
+    Migration {
+        version: 6,
+        kind: MigrationKind::Sql(V6_PROFILE_SCOPING),
+    },
+    Migration {
+        version: 7,
+        kind: MigrationKind::Sql(V7_CATALOG_TABLE),
+    },
+    Migration {
+        version: 8,
+        kind: MigrationKind::Sql(V8_CATALOG_TRAINED_WORDS),
+    },
+    Migration {
+        version: 9,
+        kind: MigrationKind::Sql(V9_DROP_CATALOG),
+    },
+    Migration {
+        version: 10,
+        kind: MigrationKind::Sql(V10_GENERATION_METADATA_JSON),
+    },
+    Migration {
+        version: 11,
+        kind: MigrationKind::Sql(V11_CHAIN_JOBS),
+    },
+    Migration {
+        version: 12,
+        kind: MigrationKind::Sql(V12_DEVICE_PREFERENCES),
+    },
+    Migration {
+        version: 13,
+        kind: MigrationKind::Sql(V13_SCHEDULER_ESTIMATES),
+    },
+    Migration {
+        version: 14,
+        kind: MigrationKind::Sql(V14_SCHEDULER_ESTIMATE_EVIDENCE),
+    },
+    Migration {
+        version: 15,
+        kind: MigrationKind::Sql(V15_SCHEDULER_ESTIMATE_RUNTIME),
+    },
+];
+
+/// The highest migration version this build ships. Exposed publicly so
+/// operators / tests can assert what schema level they're running against.
+pub const SCHEMA_VERSION: i64 = 15;
+
+/// v1 → v2: rewrite every `output_dir` value to its canonical form so
+/// rows written by the v0.8.x release (which keyed on raw paths) keep
+/// matching the new canonicalized lookups. Without this, an upgraded
+/// install would see every row written under `/tmp/...` or a symlinked
+/// directory stop matching queries, and reconcile would insert fresh
+/// duplicates under the canonical key.
+///
+/// The rewrite is conflict-safe: if a row already exists under the
+/// canonical key (e.g. because both forms somehow got written), we
+/// prefer the canonical row and drop the legacy one.
+fn canonicalize_existing_output_dirs(tx: &Transaction<'_>) -> Result<()> {
+    #[derive(Debug)]
+    struct Row {
+        id: i64,
+        output_dir: String,
+        filename: String,
+    }
+
+    // Pull the full set up front — the table is tiny (rows measured in
+    // thousands at most) and avoids holding a statement open while we
+    // run UPDATE/DELETE against the same table.
+    let mut stmt = tx.prepare("SELECT id, output_dir, filename FROM generations")?;
+    let rows: Vec<Row> = stmt
+        .query_map([], |r| {
+            Ok(Row {
+                id: r.get(0)?,
+                output_dir: r.get(1)?,
+                filename: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let mut rewritten = 0u64;
+    let mut dropped_legacy_dup = 0u64;
+    for row in rows {
+        let canonical = canonical_dir_string(std::path::Path::new(&row.output_dir));
+        if canonical == row.output_dir {
+            continue;
+        }
+        // Is there already a row under the canonical key + same filename?
+        let conflict: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM generations WHERE output_dir = ?1 AND filename = ?2",
+                rusqlite::params![canonical, row.filename],
+                |r| r.get(0),
+            )
+            .ok();
+        if conflict.is_some_and(|id| id != row.id) {
+            // Canonical row wins — drop the legacy one to keep UNIQUE happy.
+            tx.execute(
+                "DELETE FROM generations WHERE id = ?1",
+                rusqlite::params![row.id],
+            )?;
+            dropped_legacy_dup += 1;
+        } else {
+            tx.execute(
+                "UPDATE generations SET output_dir = ?1 WHERE id = ?2",
+                rusqlite::params![canonical, row.id],
+            )?;
+            rewritten += 1;
+        }
+    }
+    if rewritten > 0 || dropped_legacy_dup > 0 {
+        tracing::info!(
+            rewritten,
+            dropped_legacy_dup,
+            "v2 migration canonicalized existing output_dir keys"
+        );
+    }
+    Ok(())
+}
+
+/// Apply every migration whose version is greater than the DB's current
+/// `user_version` pragma. Runs each migration in its own transaction —
+/// partial failures leave the DB at the previous version instead of a
+/// half-migrated state. A catastrophic crash between migrations is safe
+/// because each transaction commits the `user_version` bump alongside
+/// the DDL.
+pub fn apply_pending(conn: &mut Connection) -> Result<i64> {
+    // Sanity-check the migration list in debug builds — the SCHEMA_VERSION
+    // constant must match the last entry and versions must be monotonic.
+    debug_assert!(!MIGRATIONS.is_empty(), "migration list cannot be empty");
+    debug_assert_eq!(
+        MIGRATIONS.last().map(|m| m.version),
+        Some(SCHEMA_VERSION),
+        "SCHEMA_VERSION must match the last migration"
+    );
+    for win in MIGRATIONS.windows(2) {
+        debug_assert!(
+            win[0].version < win[1].version,
+            "migration versions must be strictly increasing"
+        );
+    }
+
+    // Concurrency: multiple processes open mold.db simultaneously in the
+    // default setup (`mold tui` beside its auto-spawned `mold serve`).
+    // Each migration therefore runs under an IMMEDIATE transaction — the
+    // write lock is taken up front — and re-reads `user_version` inside
+    // that lock. A connection that lost the race sees the bumped version
+    // and skips, instead of re-applying DDL and corrupting the schema
+    // ("duplicate column" on every subsequent open).
+    let mut current;
+    loop {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        current = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let Some(m) = MIGRATIONS.iter().find(|m| m.version > current) else {
+            break;
+        };
+        if m.version != current + 1 {
+            bail!(
+                "migration gap: DB at v{}, next migration is v{}, expected v{}",
+                current,
+                m.version,
+                current + 1
+            );
+        }
+        match &m.kind {
+            MigrationKind::Sql(sql) => tx.execute_batch(sql)?,
+            MigrationKind::Rust(run) => run(&tx)?,
+        }
+        // `user_version` pragma doesn't bind parameters — safe because
+        // `m.version` is compile-time constant from our own source.
+        tx.execute_batch(&format!("PRAGMA user_version = {};", m.version))?;
+        tx.commit()?;
+        tracing::info!(version = m.version, "applied metadata DB migration");
+    }
+    Ok(current)
+}
+
+/// Read the DB's current schema version from the `user_version` pragma.
+/// A freshly-created DB returns `0`.
+pub(crate) fn current_version(conn: &Connection) -> Result<i64> {
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_opens_of_a_fresh_db_all_migrate_safely() {
+        // Regression: `mold tui` + its auto-spawned `mold serve` open the
+        // same mold.db at boot. Racing connections both read the old
+        // user_version and both applied the same ALTER TABLE — the loser
+        // hit "duplicate column" and the file failed every later open.
+        let tmp = std::env::temp_dir().join(format!(
+            "mold-db-migrate-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("mold.db");
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || crate::MetadataDb::open(&path).map(|_| ()))
+            })
+            .collect();
+        for h in handles {
+            h.join()
+                .expect("thread panicked")
+                .expect("every racing open must migrate or observe cleanly");
+        }
+        // And the file must still open fine afterwards.
+        crate::MetadataDb::open(&path).expect("post-race open must succeed");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn migration_list_invariants_hold() {
+        assert!(!MIGRATIONS.is_empty());
+        assert_eq!(MIGRATIONS.last().unwrap().version, SCHEMA_VERSION);
+        for win in MIGRATIONS.windows(2) {
+            assert!(win[0].version < win[1].version);
+        }
+    }
+
+    #[test]
+    fn apply_pending_on_fresh_db_reaches_schema_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let v = apply_pending(&mut conn).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn apply_pending_is_idempotent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_pending(&mut conn).unwrap();
+        let v1 = current_version(&conn).unwrap();
+        apply_pending(&mut conn).unwrap();
+        let v2 = current_version(&conn).unwrap();
+        assert_eq!(v1, v2);
+    }
+
+    /// Synthesize an ad-hoc DDL migration at runtime (without touching the
+    /// real MIGRATIONS list) to prove the transaction wrapping + ordering
+    /// works. This is the pattern future `ALTER TABLE ADD COLUMN`
+    /// migrations will follow.
+    #[test]
+    fn transaction_wraps_each_migration() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_pending(&mut conn).unwrap();
+
+        let sql = "ALTER TABLE generations ADD COLUMN test_col TEXT;\n\
+                   PRAGMA user_version = 99;";
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(sql).unwrap();
+        tx.commit().unwrap();
+
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('generations') WHERE name = 'test_col'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(current_version(&conn).unwrap(), 99);
+    }
+
+    /// v2 migration (Codex finding): simulate the pre-upgrade state where
+    /// v1 rows were written under a non-canonical path. After v2 runs,
+    /// the rows must sit at the canonical key so new queries can find
+    /// them — no orphans, no duplicates.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn v2_canonicalizes_legacy_tmp_rows_on_macos() {
+        // Apply v1 only so we control the pre-v2 row layout.
+        let mut conn = Connection::open_in_memory().unwrap();
+        let v1_only = Migration {
+            version: 1,
+            kind: MigrationKind::Sql(V1_INITIAL_SCHEMA),
+        };
+        let tx = conn.transaction().unwrap();
+        match &v1_only.kind {
+            MigrationKind::Sql(sql) => tx.execute_batch(sql).unwrap(),
+            _ => unreachable!(),
+        }
+        tx.execute_batch("PRAGMA user_version = 1;").unwrap();
+        tx.commit().unwrap();
+
+        // Seed a row under a non-canonical /tmp alias.
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let legacy_path = tmp.path().to_string_lossy().into_owned();
+        assert!(legacy_path.starts_with("/tmp/"), "test setup sanity");
+        conn.execute(
+            "INSERT INTO generations
+                (filename, output_dir, created_at_ms, format, model)
+             VALUES (?1, ?2, 0, 'png', 'm')",
+            rusqlite::params!["legacy.png", legacy_path],
+        )
+        .unwrap();
+
+        // Now run the real migration pipeline — v2 should rewrite the row.
+        let final_v = apply_pending(&mut conn).unwrap();
+        assert_eq!(final_v, SCHEMA_VERSION);
+
+        let stored: String = conn
+            .query_row(
+                "SELECT output_dir FROM generations WHERE filename = 'legacy.png'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let canonical = canonical_dir_string(tmp.path());
+        assert_eq!(stored, canonical, "v2 must rewrite legacy /tmp key");
+        assert_ne!(stored, legacy_path, "must be the canonical form");
+    }
+
+    /// v2 edge case: if a row already exists under the canonical key when
+    /// the legacy row is encountered, the migration must drop the legacy
+    /// row rather than blow up the UNIQUE constraint.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn v2_drops_legacy_dup_when_canonical_already_present() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(V1_INITIAL_SCHEMA).unwrap();
+        tx.execute_batch("PRAGMA user_version = 1;").unwrap();
+        tx.commit().unwrap();
+
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let legacy = tmp.path().to_string_lossy().into_owned();
+        let canonical = canonical_dir_string(tmp.path());
+        assert_ne!(legacy, canonical);
+
+        // Seed both a legacy-keyed and a canonical-keyed row with the same filename.
+        conn.execute(
+            "INSERT INTO generations (filename, output_dir, created_at_ms, format, model)
+             VALUES ('dup.png', ?1, 0, 'png', 'm')",
+            rusqlite::params![legacy],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO generations (filename, output_dir, created_at_ms, format, model)
+             VALUES ('dup.png', ?1, 0, 'png', 'm')",
+            rusqlite::params![canonical],
+        )
+        .unwrap();
+
+        apply_pending(&mut conn).unwrap();
+
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM generations WHERE filename = 'dup.png'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "legacy row should be dropped, canonical kept");
+        let kept: String = conn
+            .query_row(
+                "SELECT output_dir FROM generations WHERE filename = 'dup.png'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, canonical);
+    }
+
+    // ------------------------------------------------------------------
+    // v3 / v4 / v5 migration tests — added for feat/sqlite-settings.
+    // These assert the shape of the new tables before the migrations
+    // land, so a regression in any future refactor is caught early.
+    // ------------------------------------------------------------------
+
+    fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info('{table}')"))
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    fn table_exists(conn: &Connection, table: &str) -> bool {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                rusqlite::params![table],
+                |r| r.get(0),
+            )
+            .unwrap();
+        n == 1
+    }
+
+    fn index_exists(conn: &Connection, index: &str) -> bool {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                rusqlite::params![index],
+                |r| r.get(0),
+            )
+            .unwrap();
+        n == 1
+    }
+
+    #[test]
+    fn fresh_db_reaches_latest_schema_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_pending(&mut conn).unwrap();
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            SCHEMA_VERSION,
+            "fresh DB must end at the latest SCHEMA_VERSION",
+        );
+        assert_eq!(SCHEMA_VERSION, 15);
+        assert!(table_exists(&conn, "device_preferences"));
+        assert_eq!(
+            column_names(&conn, "device_preferences"),
+            vec!["device_id", "desired_enabled", "updated_at"]
+        );
+    }
+
+    #[test]
+    fn v14_preserves_v13_scheduler_estimates_with_compatible_defaults() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for migration in MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version <= 13)
+        {
+            let tx = conn.transaction().unwrap();
+            match migration.kind {
+                MigrationKind::Sql(sql) => tx.execute_batch(sql).unwrap(),
+                MigrationKind::Rust(run) => run(&tx).unwrap(),
+            }
+            tx.execute_batch(&format!("PRAGMA user_version = {};", migration.version))
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO scheduler_estimates (
+                estimate_key, device_class, model_fingerprint, work_kind, shape_bucket,
+                execution_fingerprint, sample_count, ewma_total_ms, ewma_load_ms,
+                vram_high_water_bytes, host_high_water_bytes, last_observed_at
+             ) VALUES ('legacy', 'cuda:sm86', 'cv:3143864', 'generation', '1024',
+                       'bf16', 7, 1000.0, 100.0, 12000, NULL, 10)",
+            [],
+        )
+        .unwrap();
+
+        apply_pending(&mut conn).unwrap();
+
+        let migrated: (String, i64, i64, String) = conn
+            .query_row(
+                "SELECT model_family, failure_count, invalidated_count, last_outcome
+                 FROM scheduler_estimates WHERE estimate_key = 'legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(migrated, ("".into(), 0, 0, "success".into()));
+    }
+
+    /// v6: `settings` keeps every existing row under `profile = 'default'`
+    /// and the composite PK `(profile, key)` is in place.
+    #[test]
+    fn v6_moves_existing_settings_to_default_profile() {
+        // Seed a v5 DB with real settings rows, then let apply_pending
+        // migrate it forward.
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(V1_INITIAL_SCHEMA).unwrap();
+        tx.execute_batch(V3_SETTINGS_TABLE).unwrap();
+        tx.execute_batch(V4_MODEL_PREFS_TABLE).unwrap();
+        tx.execute_batch(V5_PROMPT_HISTORY_TABLE).unwrap();
+        tx.execute_batch("PRAGMA user_version = 5;").unwrap();
+        tx.commit().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value, value_type, updated_at_ms)
+             VALUES ('tui.theme', 'mocha', 'string', 123)",
+            [],
+        )
+        .unwrap();
+
+        apply_pending(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        let cols = column_names(&conn, "settings");
+        assert!(
+            cols.iter().any(|c| c == "profile"),
+            "settings must gain a profile column, got {cols:?}"
+        );
+
+        let (profile, value): (String, String) = conn
+            .query_row(
+                "SELECT profile, value FROM settings WHERE key = 'tui.theme'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(profile, "default");
+        assert_eq!(value, "mocha");
+    }
+
+    /// v6: `model_prefs` keeps every existing row under `profile = 'default'`.
+    #[test]
+    fn v6_moves_existing_model_prefs_to_default_profile() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(V1_INITIAL_SCHEMA).unwrap();
+        tx.execute_batch(V3_SETTINGS_TABLE).unwrap();
+        tx.execute_batch(V4_MODEL_PREFS_TABLE).unwrap();
+        tx.execute_batch(V5_PROMPT_HISTORY_TABLE).unwrap();
+        tx.execute_batch("PRAGMA user_version = 5;").unwrap();
+        tx.commit().unwrap();
+        conn.execute(
+            "INSERT INTO model_prefs
+                (model, width, height, steps, updated_at_ms)
+             VALUES ('flux-dev:q4', 1024, 1024, 20, 123)",
+            [],
+        )
+        .unwrap();
+
+        apply_pending(&mut conn).unwrap();
+
+        let cols = column_names(&conn, "model_prefs");
+        assert!(
+            cols.iter().any(|c| c == "profile"),
+            "model_prefs must gain a profile column, got {cols:?}"
+        );
+        let (profile, width): (String, i64) = conn
+            .query_row(
+                "SELECT profile, width FROM model_prefs WHERE model = 'flux-dev:q4'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(profile, "default");
+        assert_eq!(width, 1024);
+    }
+
+    #[test]
+    fn v11_upgrade_adds_empty_machine_wide_device_preferences() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        for migration in MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version <= 11)
+        {
+            match &migration.kind {
+                MigrationKind::Sql(sql) => tx.execute_batch(sql).unwrap(),
+                MigrationKind::Rust(run) => run(&tx).unwrap(),
+            }
+        }
+        tx.execute_batch("PRAGMA user_version = 11;").unwrap();
+        tx.commit().unwrap();
+
+        apply_pending(&mut conn).unwrap();
+
+        assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(table_exists(&conn, "device_preferences"));
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM device_preferences", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "discovery must not create preference rows");
+        assert!(
+            !column_names(&conn, "device_preferences")
+                .iter()
+                .any(|column| column == "profile"),
+            "device preferences are machine-wide, not profile-scoped"
+        );
+    }
+
+    /// v6: two rows with the same `key` but different `profile` values
+    /// coexist under the composite PK.
+    #[test]
+    fn v6_allows_same_key_across_profiles() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_pending(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO settings (profile, key, value, value_type, updated_at_ms)
+             VALUES ('default', 'tui.theme', 'mocha', 'string', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings (profile, key, value, value_type, updated_at_ms)
+             VALUES ('dev', 'tui.theme', 'nord', 'string', 1)",
+            [],
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM settings WHERE key = 'tui.theme'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 2, "same key under distinct profiles must coexist");
+    }
+
+    #[test]
+    fn v3_creates_settings_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_pending(&mut conn).unwrap();
+        assert!(table_exists(&conn, "settings"));
+        let cols = column_names(&conn, "settings");
+        for expected in &["key", "value", "value_type", "updated_at_ms"] {
+            assert!(
+                cols.iter().any(|c| c == *expected),
+                "settings table missing column {expected}; got {cols:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v4_creates_model_prefs_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_pending(&mut conn).unwrap();
+        assert!(table_exists(&conn, "model_prefs"));
+        let cols = column_names(&conn, "model_prefs");
+        // Spot-check the invariants — every field we persist must exist.
+        for expected in &[
+            "model",
+            "width",
+            "height",
+            "steps",
+            "guidance",
+            "scheduler",
+            "seed_mode",
+            "batch",
+            "format",
+            "lora_path",
+            "lora_scale",
+            "expand",
+            "offload",
+            "strength",
+            "control_scale",
+            "frames",
+            "fps",
+            "last_prompt",
+            "last_negative",
+            "updated_at_ms",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == *expected),
+                "model_prefs missing column {expected}; got {cols:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v5_creates_prompt_history_table_with_indexes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_pending(&mut conn).unwrap();
+        assert!(table_exists(&conn, "prompt_history"));
+        let cols = column_names(&conn, "prompt_history");
+        for expected in &["id", "prompt", "negative", "model", "created_at_ms"] {
+            assert!(
+                cols.iter().any(|c| c == *expected),
+                "prompt_history missing column {expected}; got {cols:?}"
+            );
+        }
+        assert!(
+            index_exists(&conn, "idx_prompt_hist_created"),
+            "missing created-desc index on prompt_history"
+        );
+        assert!(
+            index_exists(&conn, "idx_prompt_hist_model"),
+            "missing model index on prompt_history"
+        );
+    }
+
+    /// Upgrading a v2 DB with existing `generations` rows must not clobber
+    /// those rows. The whole point of additive migrations is that prod data
+    /// survives a version bump.
+    #[test]
+    fn upgrade_from_v2_preserves_generations_table() {
+        // Manually seed a v2 DB (v1 schema + v2 user_version).
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(V1_INITIAL_SCHEMA).unwrap();
+        tx.execute_batch("PRAGMA user_version = 2;").unwrap();
+        tx.commit().unwrap();
+
+        // Seed a representative row.
+        conn.execute(
+            "INSERT INTO generations (filename, output_dir, created_at_ms, format, model, prompt)
+             VALUES ('legacy.png', '/out', 1000, 'png', 'flux-dev:q4', 'a cat')",
+            [],
+        )
+        .unwrap();
+
+        // Apply the pending v3/v4/v5/v6 migrations.
+        apply_pending(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        // Original row intact.
+        let prompt: String = conn
+            .query_row(
+                "SELECT prompt FROM generations WHERE filename = 'legacy.png'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(prompt, "a cat");
+
+        // New tables exist and are empty.
+        assert!(table_exists(&conn, "settings"));
+        assert!(table_exists(&conn, "model_prefs"));
+        assert!(table_exists(&conn, "prompt_history"));
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// A migration whose SQL is malformed must not advance the version.
+    #[test]
+    fn failed_migration_rolls_back_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_pending(&mut conn).unwrap();
+        let before = current_version(&conn).unwrap();
+
+        let tx = conn.transaction().unwrap();
+        let err = tx.execute_batch("THIS IS NOT SQL;");
+        assert!(err.is_err());
+        // `tx` drops here and rolls back. Version should stay put.
+        drop(tx);
+        assert_eq!(current_version(&conn).unwrap(), before);
+    }
+}
+
+#[cfg(test)]
+mod v9_tests {
+    //! v7 + v8 added the `catalog` + `catalog_fts` tables; v9 dropped
+    //! them once the SPA, CLI, and server moved to live HF/Civitai.
+    //! These tests pin the drop so a future re-add doesn't silently
+    //! reintroduce the bulk-scrape DB.
+
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn schema_version_is_thirteen() {
+        assert_eq!(SCHEMA_VERSION, 15);
+    }
+
+    #[test]
+    fn fresh_db_does_not_have_catalog_tables() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_pending(&mut conn).unwrap();
+        let tables: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name LIKE 'catalog%'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            tables.is_empty(),
+            "v9 must drop catalog* tables, found: {tables:?}"
+        );
+    }
+
+    /// Forward-only migration from a pre-v9 DB: a v8 install with rows
+    /// in the catalog table must end up at v9 with the table gone.
+    #[test]
+    fn v8_to_v9_drops_catalog_data() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(V1_INITIAL_SCHEMA).unwrap();
+        tx.execute_batch(V3_SETTINGS_TABLE).unwrap();
+        tx.execute_batch(V4_MODEL_PREFS_TABLE).unwrap();
+        tx.execute_batch(V5_PROMPT_HISTORY_TABLE).unwrap();
+        tx.execute_batch(V6_PROFILE_SCOPING).unwrap();
+        tx.execute_batch(V7_CATALOG_TABLE).unwrap();
+        tx.execute_batch(V8_CATALOG_TRAINED_WORDS).unwrap();
+        tx.execute_batch("PRAGMA user_version = 8;").unwrap();
+        tx.commit().unwrap();
+        conn.execute(
+            "INSERT INTO catalog (id, source, source_id, name, family, family_role, modality, kind, file_format, bundling, download_recipe, supported, added_at)
+             VALUES ('hf:legacy', 'hf', 'legacy', 'L', 'flux', 'foundation', 'image', 'checkpoint', 'safetensors', 'separated', '{}', 1, 0)",
+            [],
+        ).unwrap();
+
+        apply_pending(&mut conn).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='catalog'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 0, "catalog table must be dropped after v9");
+    }
+}
+
+#[cfg(test)]
+mod v15_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn v14_runtime_migration_preserves_old_rows_with_null_runtime() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(V13_SCHEDULER_ESTIMATES).unwrap();
+        conn.execute_batch(V14_SCHEDULER_ESTIMATE_EVIDENCE).unwrap();
+        conn.execute(
+            "INSERT INTO scheduler_estimates (
+                estimate_key, device_class, model_fingerprint, work_kind,
+                shape_bucket, execution_fingerprint, sample_count,
+                ewma_total_ms, ewma_load_ms, last_observed_at
+             ) VALUES ('legacy', 'cuda:sm86', 'flux', 'generation',
+                '512x512', 'bf16', 4, 1200.0, 200.0, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA user_version = 14;").unwrap();
+
+        apply_pending(&mut conn).unwrap();
+
+        assert_eq!(current_version(&conn).unwrap(), 15);
+        let runtime: Option<f64> = conn
+            .query_row(
+                "SELECT ewma_runtime_ms FROM scheduler_estimates WHERE estimate_key = 'legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(runtime, None);
+    }
+}

@@ -1,0 +1,2902 @@
+mod catalog_bridge;
+mod commands;
+mod control;
+mod errors;
+mod fs_util;
+mod metadata_db;
+mod output;
+mod procinfo;
+#[cfg(test)]
+mod test_support;
+mod theme;
+mod ui;
+
+use clap::{builder::ValueHint, CommandFactory, Parser, Subcommand};
+use clap_complete::engine::ArgValueCandidates;
+use mold_core::{OutputFormat, Scheduler};
+
+/// Value parser for OutputFormat with tab-completion candidates.
+fn output_format_parser(formats: &'static [&'static str]) -> clap::builder::ValueParser {
+    let parser = clap::builder::TypedValueParser::map(
+        clap::builder::PossibleValuesParser::new(formats),
+        |s: String| s.parse::<OutputFormat>().unwrap(),
+    );
+    clap::builder::ValueParser::new(parser)
+}
+
+#[derive(Clone, clap::ValueEnum)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(Clone, clap::ValueEnum)]
+pub(crate) enum Ltx2SpatialUpscaleArg {
+    #[value(name = "x1.5")]
+    X1_5,
+    #[value(name = "x2")]
+    X2,
+}
+
+#[derive(Clone, clap::ValueEnum)]
+pub(crate) enum Ltx2TemporalUpscaleArg {
+    #[value(name = "x2")]
+    X2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Ltx2PipelineArg {
+    #[value(name = "one-stage")]
+    OneStage,
+    #[value(name = "two-stage")]
+    TwoStage,
+    #[value(name = "two-stage-hq")]
+    TwoStageHq,
+    #[value(name = "distilled")]
+    Distilled,
+    #[value(name = "ic-lora")]
+    IcLora,
+    #[value(name = "keyframe")]
+    Keyframe,
+    #[value(name = "a2vid")]
+    A2Vid,
+    #[value(name = "retake")]
+    Retake,
+}
+
+/// Sentinel error: the command already printed diagnostics to stderr.
+/// The main handler should just exit(1) without printing anything extra.
+#[derive(Debug)]
+struct AlreadyReported;
+
+impl std::fmt::Display for AlreadyReported {
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
+impl std::error::Error for AlreadyReported {}
+
+#[derive(Parser)]
+#[command(
+    name = "mold",
+    about = "Local AI image generation — FLUX, SD1.5, SDXL & Z-Image diffusion models on your GPU",
+    after_long_help = "\
+Quick start:
+  mold pull flux-schnell:q8        Download a model
+  mold run \"a cat on a skateboard\"  Generate an image
+
+Run 'mold <command> --help' for more information on a command.
+
+Report bugs: https://github.com/utensils/mold/issues"
+)]
+#[command(version = mold_core::build_info::FULL_VERSION, propagate_version = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// List all configuration values
+    List {
+        /// Output as JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Get a configuration value by key
+    Get {
+        /// Config key (e.g. server_port, expand.backend, models.flux-dev:q4.default_steps)
+        #[arg(add = ArgValueCandidates::new(commands::config::complete_config_key))]
+        key: String,
+        /// Output raw value only (no decoration), for scripting
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Set a configuration value
+    Set {
+        /// Config key (e.g. server_port, expand.backend)
+        #[arg(add = ArgValueCandidates::new(commands::config::complete_config_key))]
+        key: String,
+        /// Value to set (use "none" to clear optional fields)
+        value: String,
+    },
+    /// Show the config file path
+    Path,
+    /// Open config file in $EDITOR
+    Edit,
+    /// Show which surface (file, db, env) owns a given key
+    Where {
+        /// Config key to inspect
+        #[arg(add = ArgValueCandidates::new(commands::config::complete_config_key))]
+        key: String,
+    },
+    /// Drop a DB-backed key so the next read falls back to config.toml / env / default.
+    ///
+    /// Rejects TOML-only keys with a helpful error — those are edited by
+    /// `mold config set` or by editing `config.toml` directly.
+    Reset {
+        /// Config key to reset. Use `--all` instead of a key to drop every
+        /// DB row.
+        #[arg(
+            required_unless_present = "all",
+            add = ArgValueCandidates::new(commands::config::complete_config_key)
+        )]
+        key: Option<String>,
+        /// Drop every DB row for the active profile.
+        #[arg(long, conflicts_with = "key")]
+        all: bool,
+        /// Skip the confirmation prompt when using `--all`.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GpuAction {
+    /// List all runtime-visible devices.
+    List {
+        /// Output the stable-ID device inventory as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop assigning new work to a device; active work drains first.
+    Disable {
+        /// Opaque stable ID (preferred) or current display ordinal.
+        device: String,
+    },
+    /// Return a disabled or draining device to service.
+    Enable {
+        /// Opaque stable ID (preferred) or current display ordinal.
+        device: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RunpodAction {
+    /// Check RunPod auth, endpoint, and account info
+    Doctor,
+    /// List available GPU types
+    Gpus {
+        /// Show all GPUs (not just commonly-used ones)
+        #[arg(long)]
+        all: bool,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List datacenters; `--gpu <name>` filters by GPU stock
+    Datacenters {
+        /// Filter by GPU display name (e.g. "RTX 4090")
+        #[arg(long, add = ArgValueCandidates::new(commands::runpod::complete_gpu_id))]
+        gpu: Option<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage persistent RunPod network volumes
+    #[command(alias = "volumes", alias = "volume")]
+    NetworkVolume {
+        #[command(subcommand)]
+        action: RunpodNetworkVolumeAction,
+    },
+    /// List pods in your account
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show details for a single pod
+    Get {
+        /// Pod id
+        #[arg(add = ArgValueCandidates::new(commands::runpod::complete_pod_id))]
+        pod_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new pod (with smart defaults if fields are omitted)
+    #[command(after_long_help = "\
+Examples:
+  mold runpod create                         # smart defaults, first available stock
+  mold runpod create --gpu 5090              # specific GPU
+  mold runpod create --gpu 4090 --dc US-IL-1 # pin to a datacenter
+  mold runpod create --model flux-dev:q4     # preload a model via MOLD_DEFAULT_MODEL
+  mold runpod create --dry-run               # print plan without creating")]
+    Create {
+        /// Pod name (auto-generated if omitted)
+        #[arg(long)]
+        name: Option<String>,
+        /// GPU (e.g. 4090, 5090, a100, l40s, h100, or full NVIDIA name)
+        #[arg(long, add = ArgValueCandidates::new(commands::runpod::complete_gpu_id))]
+        gpu: Option<String>,
+        /// Datacenter id (e.g. EUR-IS-2, US-IL-1)
+        #[arg(long = "dc", add = ArgValueCandidates::new(commands::runpod::complete_dc_id))]
+        datacenter: Option<String>,
+        /// Attach this persistent network volume (forces Secure Cloud and its datacenter)
+        #[arg(long, add = ArgValueCandidates::new(commands::runpod::complete_network_volume_id))]
+        network_volume: Option<String>,
+        /// Cloud tier: secure or community
+        #[arg(long, default_value = "secure", add = ArgValueCandidates::new(commands::runpod::complete_cloud_type))]
+        cloud: String,
+        /// Container disk size in GB
+        #[arg(long, default_value_t = 20)]
+        disk: u32,
+        /// Volume size in GB (mounted at /workspace)
+        #[arg(long, default_value_t = 50)]
+        volume: u32,
+        /// Override the image tag (e.g. latest, latest-sm120)
+        #[arg(long)]
+        image_tag: Option<String>,
+        /// Preload this model via MOLD_DEFAULT_MODEL
+        #[arg(long)]
+        model: Option<String>,
+        /// Wire HF_TOKEN={{ RUNPOD_SECRET_HF_TOKEN }} into the pod env
+        #[arg(long)]
+        hf_token: bool,
+        /// Print the request plan and exit without creating
+        #[arg(long)]
+        dry_run: bool,
+        /// Output created pod as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a pod (billing paused, storage retained)
+    Stop {
+        #[arg(add = ArgValueCandidates::new(commands::runpod::complete_pod_id))]
+        pod_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a stopped pod
+    Start {
+        #[arg(add = ArgValueCandidates::new(commands::runpod::complete_pod_id))]
+        pod_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a pod (irreversible, no confirmation)
+    Delete {
+        #[arg(add = ArgValueCandidates::new(commands::runpod::complete_pod_id))]
+        pod_id: String,
+        /// No-op retained for backward compatibility — delete is always non-interactive.
+        #[arg(long, short = 'f', hide = true)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print `export MOLD_HOST=…` for the given pod (shell-evalable)
+    #[command(after_long_help = "\
+Example:
+  eval \"$(mold runpod connect <pod-id>)\"")]
+    Connect {
+        #[arg(add = ArgValueCandidates::new(commands::runpod::complete_pod_id))]
+        pod_id: String,
+        /// Also verify the pod is reachable before printing
+        #[arg(long)]
+        check: bool,
+    },
+    /// Validate a pod and print the RunPod console logs handoff
+    Logs {
+        #[arg(add = ArgValueCandidates::new(commands::runpod::complete_pod_id))]
+        pod_id: String,
+        /// Deprecated: RunPod exposes live logs only in its web console
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
+    /// Show spend summary: balance, active pods, historical spend
+    Usage {
+        /// Historical window (e.g. 7d, 24h, 2w)
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate on a fresh or warm RunPod pod, save to ./mold-outputs/
+    #[command(after_long_help = "\
+Examples:
+  mold runpod run \"a cat on a skateboard\"
+  mold runpod run \"a sunset\" --model flux2-klein:q8
+  mold runpod run \"a robot\" --keep            # leave pod running after
+  mold runpod run \"a sunset\" --gpu 5090       # force a GPU choice")]
+    Run {
+        /// Text prompt
+        prompt: String,
+        /// Target model (e.g. flux2-klein:q8); defaults to config.default_model
+        #[arg(short, long, add = ArgValueCandidates::new(commands::run::complete_model_name))]
+        model: Option<String>,
+        /// Output directory (default ./mold-outputs)
+        #[arg(short, long, default_value = "./mold-outputs", value_hint = ValueHint::DirPath)]
+        output_dir: std::path::PathBuf,
+        /// Keep the pod running after generation (otherwise left warm)
+        #[arg(long)]
+        keep: bool,
+        /// Seed
+        #[arg(long)]
+        seed: Option<u64>,
+        /// Steps
+        #[arg(long)]
+        steps: Option<u32>,
+        /// Image width
+        #[arg(long)]
+        width: Option<u32>,
+        /// Image height
+        #[arg(long)]
+        height: Option<u32>,
+        /// GPU override (4090, 5090, a100, …)
+        #[arg(long, add = ArgValueCandidates::new(commands::runpod::complete_gpu_id))]
+        gpu: Option<String>,
+        /// Datacenter override
+        #[arg(long = "dc", add = ArgValueCandidates::new(commands::runpod::complete_dc_id))]
+        datacenter: Option<String>,
+        /// Attach this persistent network volume (forces Secure Cloud and its datacenter)
+        #[arg(long, add = ArgValueCandidates::new(commands::runpod::complete_network_volume_id))]
+        network_volume: Option<String>,
+        /// Pod-ready timeout in seconds
+        #[arg(long, default_value_t = 600)]
+        wait_timeout: u64,
+        /// Force HF_TOKEN passthrough even for non-gated models (auto-enabled
+        /// for gated models). Uses local `HF_TOKEN` env if set, else the
+        /// RunPod secret `HF_TOKEN`.
+        #[arg(long)]
+        hf_token: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RunpodNetworkVolumeAction {
+    /// List network volumes
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one network volume
+    Get {
+        #[arg(add = ArgValueCandidates::new(commands::runpod::complete_network_volume_id))]
+        volume_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create persistent storage in a Secure Cloud datacenter
+    Create {
+        #[arg(long)]
+        name: String,
+        /// Size in GB (10-3999; live RunPod production bound)
+        #[arg(long)]
+        size: u32,
+        /// Datacenter id where the volume will live
+        #[arg(long = "dc", add = ArgValueCandidates::new(commands::runpod::complete_dc_id))]
+        datacenter: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename or grow a network volume (sizes cannot shrink)
+    Update {
+        #[arg(add = ArgValueCandidates::new(commands::runpod::complete_network_volume_id))]
+        volume_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// New total size in GB (must be larger than current size)
+        #[arg(long)]
+        size: Option<u32>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Permanently delete a network volume and all of its data
+    Delete {
+        #[arg(add = ArgValueCandidates::new(commands::runpod::complete_network_volume_id))]
+        volume_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LambdaAction {
+    /// Check Lambda auth, endpoint, and account basics
+    Doctor,
+    /// List live Lambda GPU capacity and selected mold image tags
+    Availability {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deploy or repair a private tunneled mold server on Lambda Cloud
+    Deploy {
+        /// Lambda instance type name, e.g. gpu_1x_a10
+        #[arg(long)]
+        instance_type: Option<String>,
+        /// Lambda region name, e.g. us-west-1
+        #[arg(long)]
+        region: Option<String>,
+        /// Force a new instance instead of reusing state
+        #[arg(long)]
+        new: bool,
+        /// Print launch request and exit
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable phase events
+        #[arg(long)]
+        json: bool,
+        /// Copy local HF_TOKEN/CIVITAI_TOKEN to the remote service env
+        #[arg(long)]
+        forward_secrets: bool,
+        /// Enqueue this model download after the tunnel is ready
+        #[arg(long, add = ArgValueCandidates::new(commands::run::complete_model_name))]
+        model: Option<String>,
+        /// Open the local tunneled web UI in a browser
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        open_browser: bool,
+    },
+    /// Show the state-tracked Lambda instance
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print remote mold service logs over SSH
+    Logs {
+        #[arg(long, short = 'f')]
+        follow: bool,
+    },
+    /// Start or refresh the local SSH tunnel for the state-tracked instance
+    Tunnel {
+        #[arg(long)]
+        local_port: Option<u16>,
+    },
+    /// SSH into the state-tracked instance
+    Ssh,
+    /// List Lambda filesystems and usage
+    Filesystems {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Terminate the state-tracked instance and kill its local tunnel
+    Terminate {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete mold-managed Lambda resources after typed confirmation
+    Reset {
+        #[arg(long = "to-zero")]
+        to_zero: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServerAction {
+    /// Start the server as a background daemon
+    #[command(after_long_help = "\
+Examples:
+  mold server start                Start on default port 7680
+  mold server start --port 8080    Custom port")]
+    Start {
+        /// Server port
+        #[arg(long, env = "MOLD_PORT", default_value_t = 7680)]
+        port: u16,
+        /// Bind address
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+        /// Override the models directory for this process
+        #[arg(long, env = "MOLD_MODELS_DIR")]
+        models_dir: Option<String>,
+        /// Enable rotated file logging to ~/.mold/logs/
+        #[arg(long, default_value_t = true)]
+        log_file: bool,
+        /// Disable mDNS/DNS-SD advertising and server-assisted browsing
+        #[cfg(feature = "mdns")]
+        #[arg(long)]
+        no_mdns: bool,
+    },
+    /// Show status of the managed server
+    Status,
+    /// Discover mold servers advertised on the local network via mDNS
+    #[cfg(feature = "mdns")]
+    #[command(after_long_help = "\
+Examples:
+  mold server discover                 Browse for ~3s and print a table
+  mold server discover --json          Machine-readable output
+  mold server discover --probe         Also measure /health latency
+
+Advertising and server-assisted browsing are on by default when the server is
+built with the `mdns` feature; disable both per-server with
+`mold serve --no-mdns` or `MOLD_MDNS=0`.")]
+    Discover {
+        /// Seconds to browse the network before reporting
+        #[arg(long, default_value_t = 3)]
+        timeout_secs: u64,
+        /// Emit JSON instead of a table
+        #[arg(long)]
+        json: bool,
+        /// Probe each server's /health + /api/status and report latency
+        #[arg(long)]
+        probe: bool,
+    },
+    /// Stop the managed server
+    Stop,
+}
+
+#[derive(Subcommand)]
+enum ChainSub {
+    /// Parse and normalise a TOML script without submitting.
+    #[command(after_long_help = "\
+Examples:
+  mold chain validate shot.toml")]
+    Validate {
+        /// Path to the TOML chain script.
+        #[arg(value_hint = ValueHint::FilePath)]
+        path: std::path::PathBuf,
+    },
+}
+
+#[derive(clap::Subcommand)]
+pub enum JobsAction {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Resume {
+        id: String,
+    },
+    Retake {
+        id: String,
+        #[arg(long)]
+        stage: u32,
+        #[arg(long, value_enum, default_value = "cascade")]
+        mode: RetakeModeArg,
+        #[arg(long)]
+        seed_offset: Option<u64>,
+        #[arg(long)]
+        prompt: Option<String>,
+    },
+    Cancel {
+        id: String,
+    },
+    Delete {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    Gc,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy)]
+pub enum RetakeModeArg {
+    Cascade,
+    Splice,
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum Commands {
+    /// Generate images from a text prompt
+    ///
+    /// First positional arg is treated as MODEL if it matches a known model name.
+    /// Remaining args are the prompt.
+    #[command(after_long_help = "\
+Examples:
+  mold run \"a cat on a skateboard\"
+  mold run flux-dev:q4 \"a sunset over mountains\"
+  mold run \"a cat\" --seed 42 --steps 20 -o cat.png
+  mold run \"a cat\" | viu -
+  echo \"a dog\" | mold run flux-schnell")]
+    Run {
+        /// Model name (e.g. flux-dev:q4, flux-schnell)
+        #[arg(add = ArgValueCandidates::new(commands::run::complete_model_name))]
+        model_or_prompt: Option<String>,
+
+        /// Prompt text (remaining words after model)
+        prompt_rest: Vec<String>,
+
+        /// Output file path
+        #[arg(short, long, help_heading = "Output", value_hint = ValueHint::FilePath)]
+        output: Option<String>,
+
+        /// Output format
+        #[arg(long, default_value_t = OutputFormat::Png, help_heading = "Output",
+              value_parser = output_format_parser(&["png", "jpeg", "jpg", "gif", "apng", "webp", "mp4"]))]
+        format: OutputFormat,
+
+        /// Disable embedded generation metadata in PNG output for this run
+        #[arg(long, help_heading = "Output")]
+        no_metadata: bool,
+
+        /// Display generated image(s) inline in the terminal after generation
+        #[arg(long, env = "MOLD_PREVIEW", help_heading = "Output")]
+        preview: bool,
+
+        /// Image width — defaults to model config value
+        #[arg(long, help_heading = "Image")]
+        width: Option<u32>,
+
+        /// Image height — defaults to model config value
+        #[arg(long, help_heading = "Image")]
+        height: Option<u32>,
+
+        /// Number of inference steps — defaults to model config value
+        #[arg(long, help_heading = "Image")]
+        steps: Option<u32>,
+
+        /// Guidance scale — defaults to model config value
+        #[arg(long, help_heading = "Image")]
+        guidance: Option<f64>,
+
+        /// Random seed
+        #[arg(long, help_heading = "Image")]
+        seed: Option<u64>,
+
+        /// Number of images to generate
+        #[arg(long, default_value = "1", help_heading = "Image", value_parser = clap::value_parser!(u32).range(1..))]
+        batch: u32,
+
+        /// Number of video frames to generate (video models only, e.g. ltx-video).
+        /// Implies video output mode; output defaults to .gif format.
+        ///
+        /// For LTX-2 distilled, values above 97 automatically chain multiple
+        /// clips at render time (see `--clip-frames` / `--motion-tail`).
+        #[arg(long, help_heading = "Video")]
+        frames: Option<u32>,
+
+        /// Video frames per second for output encoding (default: 24).
+        /// Only used with --frames or video model families.
+        #[arg(long, help_heading = "Video")]
+        fps: Option<u32>,
+
+        /// Per-clip frame cap for chained video. When --frames exceeds this,
+        /// the CLI splits into multiple chained clips stitched at render time.
+        /// Defaults to the model's native cap (97 for LTX-2 distilled).
+        #[arg(long, value_name = "N", help_heading = "Video")]
+        clip_frames: Option<u32>,
+
+        /// Motion-tail overlap between chained clips in pixel frames. Each clip
+        /// after the first reuses this many trailing latents from the prior
+        /// clip, trimming the duplicated pixel frames at stitch time. 0 disables
+        /// latent carryover (simple concat). Default 17 — three LTX-2 latent
+        /// frames of carryover at the 8× causal temporal compression (causal-
+        /// first slot + two continuation slots, ≈0.7 s at 24 fps), enough hard-
+        /// pinned pixel context to keep scene identity coherent across clips.
+        #[arg(long, value_name = "N", default_value_t = 17, help_heading = "Video")]
+        motion_tail: u32,
+
+        /// Enable synchronized audio for LTX-2 / LTX-2.3 generation.
+        #[arg(long, help_heading = "Video", conflicts_with = "no_audio")]
+        audio: bool,
+
+        /// Disable synchronized audio for LTX-2 / LTX-2.3 generation.
+        #[arg(long, help_heading = "Video", conflicts_with = "audio")]
+        no_audio: bool,
+
+        /// Conditioning audio file for audio-to-video generation.
+        #[arg(long, help_heading = "Video", value_hint = ValueHint::FilePath)]
+        audio_file: Option<String>,
+
+        /// Source video for retake / video-to-video workflows.
+        #[arg(long, help_heading = "Video", value_hint = ValueHint::FilePath)]
+        video: Option<String>,
+
+        /// Keyframe conditioning in the form <frame:path>. Repeat for multiple keyframes.
+        #[arg(long, help_heading = "Video")]
+        keyframe: Vec<String>,
+
+        /// LTX-2 pipeline mode.
+        #[arg(long, help_heading = "Video", value_enum)]
+        pipeline: Option<Ltx2PipelineArg>,
+
+        /// Retake time range in the form <start:end> seconds.
+        #[arg(long, help_heading = "Video")]
+        retake: Option<String>,
+
+        /// Spatial upscaling mode for LTX-2.3.
+        #[arg(long, help_heading = "Video", value_enum)]
+        spatial_upscale: Option<Ltx2SpatialUpscaleArg>,
+
+        /// Temporal upscaling mode for LTX-2.3.
+        #[arg(long, help_heading = "Video", value_enum)]
+        temporal_upscale: Option<Ltx2TemporalUpscaleArg>,
+
+        /// Camera-control LoRA preset name or .safetensors path.
+        ///
+        /// Preset aliases (dolly-in, dolly-left, dolly-out, dolly-right,
+        /// jib-down, jib-up, static) currently resolve only Lightricks' LTX-2
+        /// 19B LoRAs; LTX-2.3 has no published presets yet, so use an explicit
+        /// .safetensors path for LTX-2.3.
+        #[arg(long, help_heading = "Video")]
+        camera_control: Option<String>,
+
+        /// Server URL to connect to
+        #[arg(long, env = "MOLD_HOST", help_heading = "Server")]
+        host: Option<String>,
+
+        /// Skip server and run inference locally (requires GPU features)
+        #[arg(long, help_heading = "Server")]
+        local: bool,
+
+        /// Prompt(s). Repeat for a multi-stage uniform chain with smooth
+        /// transitions. For heterogeneous stages, use --script.
+        #[arg(long, help_heading = "Image")]
+        prompt: Vec<String>,
+
+        /// Per-clip frame cap for multi-prompt sugar. Clamped to the model's
+        /// per-clip cap. Only used when --prompt is repeated. Defaults to 97
+        /// (the LTX-2 19B/22B distilled cap).
+        #[arg(long, value_name = "N", help_heading = "Video")]
+        frames_per_clip: Option<u32>,
+
+        /// Path to a `mold.chain.v1` TOML script. When set, every other
+        /// generation flag is ignored except `--output`, `--local`, `--host`,
+        /// and `--dry-run`.
+        #[arg(long, value_name = "PATH", help_heading = "Server")]
+        script: Option<std::path::PathBuf>,
+
+        /// Parse and normalise the script without submitting. Prints the
+        /// canonical stage list and estimated total frames to stdout.
+        #[arg(long, help_heading = "Server")]
+        dry_run: bool,
+
+        /// GPUs for local generation: all, none, ordinals, or stable cuda:/metal:/GPU-/MIG- IDs
+        #[arg(long, env = "MOLD_GPUS", help_heading = "Advanced")]
+        gpus: Option<String>,
+
+        /// T5 encoder variant: auto (default), fp16, q8, q6, q5, q4, q3
+        #[arg(long, help_heading = "Advanced")]
+        t5_variant: Option<String>,
+
+        /// Qwen3 text encoder variant (Z-Image): auto (default), bf16, q8, q6, iq4, q3
+        #[arg(long, help_heading = "Advanced")]
+        qwen3_variant: Option<String>,
+
+        /// Qwen2.5-VL text encoder variant (Qwen-Image): auto, bf16, q8, q6, q5, q4, q3, q2
+        #[arg(
+            long,
+            env = "MOLD_QWEN2_VARIANT",
+            value_parser = ["auto", "bf16", "q8", "q6", "q5", "q4", "q3", "q2"],
+            help_heading = "Advanced"
+        )]
+        qwen2_variant: Option<String>,
+
+        /// Qwen2.5-VL text encoder mode (Qwen-Image): auto, gpu, cpu-stage, cpu
+        /// `auto` respects the selected variant; BF16 on Metal stages after encoding, CUDA defaults stay unchanged.
+        #[arg(
+            long,
+            env = "MOLD_QWEN2_TEXT_ENCODER_MODE",
+            value_parser = ["auto", "gpu", "cpu-stage", "cpu"],
+            help_heading = "Advanced"
+        )]
+        qwen2_text_encoder_mode: Option<String>,
+
+        /// Scheduler algorithm for UNet models: ddim, euler-ancestral, uni-pc
+        /// Ignored by flow-matching models (FLUX, SD3, Z-Image, Flux.2, Qwen-Image).
+        #[arg(long, env = "MOLD_SCHEDULER", help_heading = "Advanced")]
+        scheduler: Option<Scheduler>,
+
+        /// Enable CFG++ (manifold-projection guidance, Chung et al. 2024).
+        /// Lowers usable CFG to ~1.5–2.5 and reduces guidance artifacts.
+        /// Supported on SD3, SDXL, and SD1.5 (DDIM scheduler only — others
+        /// fall back to standard CFG with a warn). Ignored by guidance-
+        /// distilled families (FLUX, Z-Image, Flux.2) and at cfg ≈ 1.0.
+        #[arg(long, env = "MOLD_CFG_PLUS", help_heading = "Advanced")]
+        cfg_plus: bool,
+
+        /// Keep all model components loaded simultaneously (faster but uses more memory).
+        /// By default, components are loaded and unloaded sequentially to reduce peak memory.
+        #[arg(long, help_heading = "Advanced")]
+        eager: bool,
+
+        /// Stream transformer blocks between CPU and GPU one at a time.
+        /// Reduces VRAM from ~24GB to ~2-4GB for large models (3-5x slower).
+        /// Auto-enabled when VRAM is insufficient. Force with MOLD_OFFLOAD=1.
+        #[arg(long, help_heading = "Advanced")]
+        offload: bool,
+
+        /// Place all text encoders (T5/CLIP/Qwen) on a specific device.
+        /// Accepts `auto` (default), `cpu`, `gpu` (= `gpu:0`), or `gpu:N`.
+        /// Applied to every model family. CLI flag overrides
+        /// `MOLD_PLACE_TEXT_ENCODERS` and any config-file placement.
+        #[arg(long = "device-text-encoders", help_heading = "Placement")]
+        device_text_encoders: Option<String>,
+
+        /// Place the transformer (FLUX / Flux.2 / Z-Image / Qwen-Image only).
+        /// Accepts `auto`, `cpu`, `gpu`, `gpu:N`. Overrides `MOLD_PLACE_TRANSFORMER`.
+        #[arg(long = "device-transformer", help_heading = "Placement")]
+        device_transformer: Option<String>,
+
+        /// Place the VAE (FLUX / Flux.2 / Z-Image / Qwen-Image only).
+        /// Accepts `auto`, `cpu`, `gpu`, `gpu:N`. Overrides `MOLD_PLACE_VAE`.
+        #[arg(long = "device-vae", help_heading = "Placement")]
+        device_vae: Option<String>,
+
+        /// Place the T5 text encoder (FLUX only). Accepts `auto`, `cpu`,
+        /// `gpu`, `gpu:N`. Overrides `MOLD_PLACE_T5`.
+        #[arg(long = "device-t5", help_heading = "Placement")]
+        device_t5: Option<String>,
+
+        /// Place CLIP-L (FLUX only). Accepts `auto`, `cpu`, `gpu`, `gpu:N`.
+        /// Overrides `MOLD_PLACE_CLIP_L`.
+        #[arg(long = "device-clip-l", help_heading = "Placement")]
+        device_clip_l: Option<String>,
+
+        /// Place CLIP-G. Accepts `auto`, `cpu`, `gpu`, `gpu:N`.
+        /// Overrides `MOLD_PLACE_CLIP_G`.
+        #[arg(long = "device-clip-g", help_heading = "Placement")]
+        device_clip_g: Option<String>,
+
+        /// Place the Qwen text encoder (Flux.2 / Z-Image / Qwen-Image).
+        /// Accepts `auto`, `cpu`, `gpu`, `gpu:N`. Overrides `MOLD_PLACE_QWEN`.
+        #[arg(long = "device-qwen", help_heading = "Placement")]
+        device_qwen: Option<String>,
+
+        /// LoRA adapter safetensors file path. Repeat for multiple LTX-2 adapters.
+        #[arg(long, help_heading = "LoRA", value_hint = ValueHint::FilePath)]
+        lora: Vec<String>,
+
+        /// LoRA effect strength (0.0 = none, 1.0 = full, up to 2.0)
+        #[arg(long, default_value = "1.0", help_heading = "LoRA")]
+        lora_scale: f64,
+
+        /// Source image(s). Repeat for multi-image edit models; use `-` for stdin on single-image families only.
+        #[arg(short = 'i', long, help_heading = "img2img", value_hint = ValueHint::FilePath)]
+        image: Vec<String>,
+
+        /// Denoising strength for img2img (0.0 = no change, 1.0 = full noise)
+        #[arg(long, default_value = "0.75", help_heading = "img2img")]
+        strength: f64,
+
+        /// Mask image for inpainting (file path; white = repaint, black = preserve)
+        #[arg(long, requires = "image", help_heading = "img2img", value_hint = ValueHint::FilePath)]
+        mask: Option<String>,
+
+        /// Control image for ControlNet conditioning (file path, e.g. edges.png)
+        #[arg(long, help_heading = "ControlNet", value_hint = ValueHint::FilePath)]
+        control: Option<String>,
+
+        /// ControlNet model name (e.g. controlnet-canny-sd15)
+        #[arg(long, requires = "control", help_heading = "ControlNet")]
+        control_model: Option<String>,
+
+        /// ControlNet conditioning scale (0.0 = no effect, 1.0 = full, up to 2.0)
+        #[arg(long, default_value = "1.0", help_heading = "ControlNet")]
+        control_scale: f64,
+
+        /// Negative prompt — what to avoid generating (CFG-based models: SD1.5, SDXL, SD3, Wuerstchen)
+        #[arg(short = 'n', long, help_heading = "Image")]
+        negative_prompt: Option<String>,
+
+        /// Suppress config-file default negative prompt (use empty unconditional)
+        #[arg(long, help_heading = "Image")]
+        no_negative: bool,
+
+        /// Enable LLM-powered prompt expansion
+        #[arg(long, env = "MOLD_EXPAND", help_heading = "Expansion")]
+        expand: bool,
+
+        /// Disable prompt expansion (overrides config/env default)
+        #[arg(long, conflicts_with = "expand", help_heading = "Expansion")]
+        no_expand: bool,
+
+        /// Expansion backend: "local" for built-in GGUF, or an OpenAI-compatible API URL
+        #[arg(long, env = "MOLD_EXPAND_BACKEND", help_heading = "Expansion")]
+        expand_backend: Option<String>,
+
+        /// LLM model for expansion (local or API model name)
+        #[arg(long, env = "MOLD_EXPAND_MODEL", help_heading = "Expansion")]
+        expand_model: Option<String>,
+
+        /// Upscale generated images with this model (e.g. real-esrgan-x4plus:fp16)
+        #[arg(long, help_heading = "Upscale", add = ArgValueCandidates::new(commands::upscale::complete_upscaler_model))]
+        upscale: Option<String>,
+    },
+
+    /// Start the inference server
+    #[command(after_long_help = "\
+Examples:
+  mold serve
+  mold serve --port 8080
+  mold serve --bind 127.0.0.1 --port 9000
+  MOLD_PORT=8080 mold serve
+
+Clients connect via MOLD_HOST=http://<addr>:<port>
+
+For gated or private Hugging Face repos, export HF_TOKEN in the server
+environment before starting mold serve.")]
+    Serve {
+        /// Server port
+        #[arg(long, env = "MOLD_PORT", default_value_t = 7680)]
+        port: u16,
+
+        /// Bind address
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+
+        /// Models directory
+        #[arg(long, env = "MOLD_MODELS_DIR", value_hint = ValueHint::DirPath)]
+        models_dir: Option<String>,
+
+        /// Log output format
+        #[arg(long, default_value = "json")]
+        log_format: LogFormat,
+
+        /// Write logs to file (~/.mold/logs/)
+        #[arg(long)]
+        log_file: bool,
+
+        /// GPUs to use: all, none, ordinals, or stable cuda:/metal:/GPU-/MIG- IDs
+        #[arg(long, env = "MOLD_GPUS")]
+        gpus: Option<String>,
+
+        /// Max queued requests before 503 (default: 200)
+        #[arg(long, env = "MOLD_QUEUE_SIZE", default_value_t = 200)]
+        queue_size: usize,
+
+        /// Also start the Discord bot in this process
+        #[cfg(feature = "discord")]
+        #[arg(long)]
+        discord: bool,
+
+        /// Disable mDNS/DNS-SD advertising and server-assisted browsing
+        #[cfg(feature = "mdns")]
+        #[arg(long)]
+        no_mdns: bool,
+    },
+
+    /// Start a stdio MCP server for LM Studio and other MCP hosts
+    #[command(after_long_help = "\
+Examples:
+  mold mcp
+  mold mcp --host http://localhost:7680
+
+Use with LM Studio by adding a stdio MCP entry whose command is the mold binary
+and whose args are [\"mcp\", \"--host\", \"http://localhost:7680\"]. Run
+`mold serve` separately before calling generation tools.")]
+    Mcp {
+        /// Server URL to connect to
+        #[arg(long, env = "MOLD_HOST")]
+        host: Option<String>,
+    },
+
+    /// Manage a background mold server daemon (start, stop, status, discover)
+    #[command(after_long_help = "\
+Examples:
+  mold server start              Start background server on port 7680
+  mold server start --port 8080  Custom port
+  mold server status             Check if server is running
+  mold server stop               Stop the server
+  mold server discover           Find mold servers on the local network (mDNS)")]
+    Server {
+        #[command(subcommand)]
+        action: ServerAction,
+    },
+
+    /// Script-mode chain authoring tools
+    #[command(after_long_help = "\
+Examples:
+  mold chain validate shot.toml    Parse and normalise a TOML chain script")]
+    Chain {
+        #[command(subcommand)]
+        action: ChainSub,
+    },
+
+    /// Manage durable chained video jobs
+    Jobs {
+        #[command(subcommand)]
+        action: JobsAction,
+    },
+
+    /// Download model weights via the running server, or locally if no server is reachable
+    #[command(after_long_help = "\
+Examples:
+  mold pull flux-schnell:q8
+  mold pull sdxl-turbo:fp16
+
+If MOLD_HOST is reachable, the download happens on that server.
+If no server is reachable, mold pulls locally.
+
+For gated or private Hugging Face repos, export HF_TOKEN=hf_... before pulling.
+When using a remote server, HF_TOKEN must be set in the server process
+environment.
+
+Run 'mold list' to see all available models.")]
+    Pull {
+        /// Model name to download
+        #[arg(add = ArgValueCandidates::new(commands::run::complete_model_name))]
+        model: String,
+
+        /// Skip SHA-256 verification after download
+        #[arg(long)]
+        skip_verify: bool,
+    },
+
+    /// Remove downloaded model(s) and their unique files
+    #[command(
+        alias = "remove",
+        after_long_help = "\
+Examples:
+  mold rm flux-dev:q4
+  mold rm flux-dev:q4 sdxl-turbo:fp16 --force
+
+Files shared between models (e.g. VAE, CLIP) are kept until no model references them."
+    )]
+    Rm {
+        /// Model name(s) to remove
+        #[arg(required = true, num_args = 1..)]
+        #[arg(add = ArgValueCandidates::new(commands::rm::complete_installed_model_name))]
+        models: Vec<String>,
+
+        /// Skip confirmation prompt
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// List locally available models — shows installed models with disk usage, plus models available to pull
+    #[command(alias = "ls")]
+    List,
+
+    /// Show disk usage overview for models, output, logs, and shared components
+    #[command(after_long_help = "\
+Examples:
+  mold stats               Show disk usage summary
+  mold stats --json        Machine-readable output")]
+    Stats {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Clean up orphaned files, stale downloads, and old output images
+    ///
+    /// Dry-run by default — shows what would be removed without deleting anything.
+    /// Use --force to actually delete files.
+    #[command(after_long_help = "\
+Examples:
+  mold clean                          Dry-run: show what would be cleaned
+  mold clean --force                  Actually delete orphaned/stale files
+  mold clean --older-than 30d         Include output images older than 30 days
+  mold clean --older-than 7d --force  Delete old output images
+
+Detects:
+  - Stale .pulling markers from interrupted downloads (>6 hours old)
+  - Orphaned shared files not referenced by any installed model
+  - hf-cache transient files (locks, partial downloads, dangling symlinks)
+  - Output images older than the specified age (with --older-than)")]
+    Clean {
+        /// Actually delete files (default is dry-run)
+        #[arg(long)]
+        force: bool,
+
+        /// Clean output images older than this duration (e.g. 30d, 7d, 24h, 12h)
+        #[arg(long, value_name = "DURATION")]
+        older_than: Option<String>,
+    },
+
+    /// Show detailed model information, or installation overview when no model is given
+    #[command(after_long_help = "\
+Examples:
+  mold info                          Installation overview
+  mold info flux-dev:q4              Model details
+  mold info sdxl-turbo:fp16 --verify Verify file integrity")]
+    Info {
+        /// Model name (e.g. flux-dev:q4). Omit for installation overview.
+        #[arg(add = ArgValueCandidates::new(commands::run::complete_model_name))]
+        model: Option<String>,
+
+        /// Verify file integrity via SHA-256 checksums (requires a model name)
+        #[arg(long)]
+        verify: bool,
+    },
+
+    /// Get or set the default model
+    ///
+    /// With no argument, shows the current default model and how it was resolved.
+    /// With a model name, sets it as the default in the config file.
+    #[command(after_long_help = "\
+Examples:
+  mold default                   Show current default model
+  mold default flux-dev:q4       Set default to flux-dev:q4
+  mold default sdxl-turbo        Set default (bare name auto-resolves)
+
+The default model is used by 'mold run' when no model is specified.
+The MOLD_DEFAULT_MODEL env var takes precedence over the config file.")]
+    Default {
+        /// Model name to set as default (e.g. flux-dev:q4). Omit to show current default.
+        #[arg(add = ArgValueCandidates::new(commands::default::complete_model_name))]
+        model: Option<String>,
+    },
+
+    /// View and edit configuration settings
+    ///
+    /// Get, set, and list all config.toml settings using dot-notation keys.
+    #[command(after_long_help = "\
+Examples:
+  mold config list                                  Show all settings
+  mold config get server_port                       Get a single value
+  mold config get server_port --raw                 Raw value for scripting
+  mold config set server_port 8080                  Set a value
+  mold config set expand.enabled true               Nested key
+  mold config set output_dir none                   Clear optional field
+  mold config set models.flux-dev:q4.default_steps 30   Per-model setting
+  mold config list --json                           Machine-readable output
+  mold config path                                  Config file location
+  mold config edit                                  Open in $EDITOR")]
+    Config {
+        /// Operate on the named profile (v6 settings scoping). Overrides
+        /// the `MOLD_PROFILE` env var for the duration of this command.
+        #[arg(long, global = true, value_name = "NAME")]
+        profile: Option<String>,
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+
+    /// Manage RunPod cloud GPU pods end-to-end
+    #[command(after_long_help = "\
+Set up once:
+  mold config set runpod.api_key <key>              Save key to config
+  export RUNPOD_API_KEY=<key>                       Or use env var
+  mold runpod doctor                                Verify auth
+
+Generate on a fresh pod (the killer feature):
+  mold runpod run \"a cat on a skateboard\"           Creates pod → generates → saves
+  mold runpod run \"a sunset\" --keep                Leave pod up for reuse
+
+Manage pods manually:
+  mold runpod gpus                                  List GPU stock
+  mold runpod create --gpu 5090                     Create a pod
+  mold runpod list                                  List active pods
+  mold runpod connect <pod-id>                      Print export MOLD_HOST=…
+  mold runpod delete <pod-id>                       Tear down")]
+    Runpod {
+        #[command(subcommand)]
+        action: RunpodAction,
+    },
+
+    /// Deploy and manage private mold servers on Lambda Cloud
+    #[command(after_long_help = "\
+Set up once:
+  mold config set lambda.api_key <key>
+  mold lambda doctor
+
+Deploy a private tunneled web UI:
+  mold lambda availability
+  mold lambda deploy --instance-type gpu_1x_a10 --region us-west-1
+
+Clean up:
+  mold lambda terminate
+  mold lambda reset --to-zero")]
+    Lambda {
+        #[command(subcommand)]
+        action: LambdaAction,
+    },
+
+    /// Preview LLM prompt expansion without generating images
+    ///
+    /// Expand a short prompt into detailed image generation prompts using an LLM.
+    /// Useful for previewing what --expand will produce.
+    #[command(after_long_help = "\
+Examples:
+  mold expand \"a cat\"
+  mold expand \"a cat\" --model flux-schnell
+  mold expand \"cyberpunk city\" --variations 5
+  mold expand \"a cat\" --variations 3 --json")]
+    Expand {
+        /// Text prompt to expand
+        prompt: String,
+
+        /// Target diffusion model (used for model-aware prompt style)
+        #[arg(short, long, add = ArgValueCandidates::new(commands::run::complete_model_name))]
+        model: Option<String>,
+
+        /// Number of prompt variations to generate
+        #[arg(long, default_value = "1")]
+        variations: usize,
+
+        /// Output as JSON array
+        #[arg(long)]
+        json: bool,
+
+        /// Expansion backend override
+        #[arg(long)]
+        backend: Option<String>,
+
+        /// LLM model name override
+        #[arg(long)]
+        expand_model: Option<String>,
+    },
+
+    /// Unload the current model from the server to free GPU memory
+    #[command(
+        after_long_help = "Requires a running server (mold serve). Use 'mold ps' to check status."
+    )]
+    Unload,
+
+    /// Show server status and loaded models
+    #[command(after_long_help = "Use 'mold unload' to free GPU memory when idle.")]
+    Ps,
+
+    /// Inspect and administer server compute devices
+    Gpu {
+        #[command(subcommand)]
+        action: GpuAction,
+    },
+
+    /// Show version information
+    Version,
+
+    /// Update mold to the latest release from GitHub
+    ///
+    /// Checks for new releases, downloads the appropriate platform binary,
+    /// verifies its SHA256 checksum, and replaces the current binary in-place.
+    #[command(
+        disable_version_flag = true,
+        after_long_help = "\
+Examples:
+  mold update                   Update to latest release
+  mold update --check           Check for updates without installing
+  mold update --version v0.7.0  Install a specific version
+  mold update --force           Reinstall even if already up-to-date"
+    )]
+    Update {
+        /// Only check for updates, don't install
+        #[arg(long)]
+        check: bool,
+
+        /// Reinstall even if the current version matches
+        #[arg(long)]
+        force: bool,
+
+        /// Install a specific version tag (e.g. v0.7.0)
+        #[arg(long)]
+        version: Option<String>,
+    },
+
+    /// Start the Discord bot (connects to a running mold server via MOLD_HOST)
+    #[cfg(feature = "discord")]
+    Discord,
+
+    /// Launch the interactive terminal UI
+    ///
+    /// Full-featured TUI for image generation with live preview,
+    /// model management, and gallery browsing.
+    #[cfg(feature = "tui")]
+    Tui {
+        /// Server URL override
+        #[arg(long, env = "MOLD_HOST")]
+        host: Option<String>,
+
+        /// Force local inference (no server connection)
+        #[arg(long)]
+        local: bool,
+    },
+
+    /// Generate shell completions (sources dynamic model-name completion)
+    #[command(after_long_help = "\
+Setup instructions:
+
+  zsh (add to ~/.zshrc):
+    source <(mold completions zsh)
+
+  bash (add to ~/.bashrc):
+    source <(mold completions bash)
+
+  fish (persist to completions dir):
+    mold completions fish | source
+    mold completions fish > ~/.config/fish/completions/mold.fish
+
+  elvish:
+    eval (mold completions elvish | slurp)
+
+  powershell (add to $PROFILE):
+    mold completions powershell | Out-String | Invoke-Expression")]
+    /// Upscale an image using a super-resolution model (Real-ESRGAN)
+    ///
+    /// Supports standalone upscaling of existing images and piped I/O.
+    #[command(after_long_help = "\
+Examples:
+  mold upscale photo.png
+  mold upscale photo.png -m real-esrgan-x4plus:fp16 -o photo_4x.png
+  mold upscale - < input.png > output.png
+  mold run \"a cat\" | mold upscale -")]
+    Upscale {
+        /// Input image file path (or - for stdin)
+        image: String,
+
+        /// Upscaler model name
+        #[arg(short, long, add = ArgValueCandidates::new(commands::upscale::complete_upscaler_model))]
+        model: Option<String>,
+
+        /// Output file path (default: <input>_upscaled.<ext>)
+        #[arg(short, long, value_hint = ValueHint::FilePath)]
+        output: Option<String>,
+
+        /// Output format
+        #[arg(long, default_value_t = OutputFormat::Png,
+              value_parser = output_format_parser(&["png", "jpeg", "jpg"]))]
+        format: OutputFormat,
+
+        /// Tile size for memory-efficient tiled inference (0 to disable)
+        #[arg(long, env = "MOLD_UPSCALE_TILE_SIZE")]
+        tile_size: Option<u32>,
+
+        /// Server URL to connect to
+        #[arg(long, env = "MOLD_HOST")]
+        host: Option<String>,
+
+        /// Skip server and run inference locally
+        #[arg(long)]
+        local: bool,
+
+        /// Display upscaled image inline in the terminal after completion
+        #[arg(long, env = "MOLD_PREVIEW")]
+        preview: bool,
+    },
+
+    Completions {
+        /// Shell to generate completions for (bash, zsh, fish, elvish, powershell)
+        shell: String,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    // Install a panic hook that prints a friendly crash report with a link
+    // to file an issue.  This only fires on Rust panics — segfaults from
+    // FFI/CUDA are OS signals and bypass this hook entirely.
+    std::panic::set_hook(Box::new(|info| {
+        // Clear any in-progress line (progress bars, spinners)
+        eprint!("\r\x1b[2K");
+        eprintln!("\n{} mold crashed unexpectedly", theme::prefix_error());
+        eprintln!();
+        if let Some(msg) = info.payload().downcast_ref::<&str>() {
+            eprintln!("  {msg}");
+        } else if let Some(msg) = info.payload().downcast_ref::<String>() {
+            eprintln!("  {msg}");
+        }
+        if let Some(loc) = info.location() {
+            eprintln!("  at {}:{}:{}", loc.file(), loc.line(), loc.column());
+        }
+        eprintln!();
+        eprintln!("  This is a bug. Please report it at:");
+        eprintln!("  https://github.com/utensils/mold/issues");
+        eprintln!();
+        eprintln!("  Include the full output above and your 'mold version'.");
+    }));
+
+    // Reset SIGPIPE to default (terminate) so piping doesn't panic.
+    // Rust ignores SIGPIPE by default, causing "broken pipe" panics when
+    // stdout is a pipe and the reader closes (e.g. `mold run ... | head`).
+    // NOTE: this disposition is wrong for long-running servers — a client
+    // dropping mid-write would kill the process via SIGPIPE. `mold serve`
+    // re-arms SIG_IGN in `mold_server::run_server()` (see issue #342).
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
+    // Handle Ctrl+C gracefully — exit immediately without letting background
+    // threads (e.g. indicatif's ctrl-c cleanup thread) panic on RecvError.
+    ctrlc::set_handler(move || {
+        // Clear the line to remove any progress bar artifacts
+        eprint!("\r\x1b[2K");
+        std::process::exit(130); // 128 + SIGINT(2), standard Unix convention
+    })
+    .ok();
+
+    if let Err(e) = run().await {
+        // If the command already printed its own diagnostics, just exit.
+        if e.downcast_ref::<AlreadyReported>().is_some() {
+            std::process::exit(1);
+        }
+
+        let msg = format!("{e}");
+
+        // Strip candle backtrace frames (numbered lines referencing candle/tokio internals).
+        // Candle's Error::bt() embeds frame numbers in the Display output.
+        let short = msg
+            .lines()
+            .take_while(|line| {
+                let t = line.trim_start();
+                !(t.len() > 2
+                    && t.as_bytes()[0].is_ascii_digit()
+                    && (t.contains("candle") || t.contains("tokio") || t.contains("at /")))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let display = if short.is_empty() { &msg } else { &short };
+
+        // Detect CUDA/Metal OOM and print a friendly message with suggestions.
+        // Note: candle wraps Metal allocation failures as CUDA_ERROR_OUT_OF_MEMORY,
+        // and Metal buffer creation failures as "Failed to create metal resource".
+        // If the error came from a remote server, we must not label it with the
+        // *client* platform's backend — see errors::RemoteInferenceError.
+        if errors::is_oom_message(&msg) {
+            let remote = e.downcast_ref::<errors::RemoteInferenceError>();
+            let ctx = match remote {
+                Some(r) => errors::OomContext::Remote { host: &r.host },
+                None => errors::OomContext::Local,
+            };
+            let (label, hints) =
+                errors::format_oom_message(&msg, ctx, cfg!(target_os = "macos"), display);
+            eprintln!("{} {label}", theme::prefix_error());
+            eprintln!();
+            for line in &hints {
+                if line.is_empty() {
+                    eprintln!();
+                } else {
+                    eprintln!("  {line}");
+                }
+            }
+            std::process::exit(1);
+        }
+
+        // Detect missing tensor errors (incompatible GGUF quantization format).
+        if msg.contains("cannot find tensor") {
+            eprintln!("{} {display}", theme::prefix_error());
+            eprintln!();
+            eprintln!("  The model file may be corrupted or uses an incompatible format.");
+            eprintln!("  Try re-downloading: mold rm <model> && mold pull <model>");
+            eprintln!("  Or try a different variant: mold list");
+            std::process::exit(1);
+        }
+
+        // For all other errors, print the stripped message (no candle backtraces).
+        // If the error is wrapped in `RemoteInferenceError`, iterate the inner
+        // error's chain: our wrapper's `Display` forwards to `inner`, so using
+        // `e.chain()` would print the same message twice — once as the top-level
+        // `error:` line and again as the first `cause:` entry.
+        let chain_source = e
+            .downcast_ref::<errors::RemoteInferenceError>()
+            .map(|r| &r.inner);
+        eprintln!("{} {display}", theme::prefix_error());
+        let chain = match chain_source {
+            Some(inner) => inner.chain().skip(1),
+            None => e.chain().skip(1),
+        };
+        for cause in chain {
+            eprintln!("  {} {cause}", theme::prefix_cause());
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
+    // Parse CLI first so we can set the log level based on the subcommand.
+    clap_complete::CompleteEnv::with_factory(Cli::command).complete();
+    let cli = Cli::parse();
+
+    // Install the DB-backed `Config` overlay hook: first load runs the
+    // one-shot config.toml → DB migration, every subsequent load picks
+    // up authoritative user-preference values from the DB. Safe to run
+    // before logging init because the hook no-ops when the DB is
+    // disabled or unavailable.
+    metadata_db::install_config_db_hooks();
+
+    // Initialize tracing. `mold serve` uses the logging module for optional
+    // file output; all other commands use stderr-only with warn level.
+    let _log_guard = match &cli.command {
+        Commands::Serve {
+            log_format,
+            log_file,
+            ..
+        } => {
+            let config = mold_core::Config::load_or_default();
+            let log_dir = config.resolved_log_dir();
+            Some(mold_server::logging::init_tracing(
+                *log_file,
+                matches!(log_format, LogFormat::Json),
+                &config.logging,
+                "info",
+                log_dir,
+            ))
+        }
+        #[cfg(feature = "tui")]
+        Commands::Tui { .. } => {
+            // TUI owns the terminal — file-only logging, no stderr output.
+            let config = mold_core::Config::load_or_default();
+            let log_dir = config.resolved_log_dir();
+            Some(mold_server::logging::init_tracing_file_only(
+                &config.logging,
+                "warn",
+                log_dir,
+            ))
+        }
+        _ => {
+            let filter = tracing_subscriber::EnvFilter::try_from_env("MOLD_LOG")
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .init();
+            None
+        }
+    };
+
+    match cli.command {
+        Commands::Run {
+            model_or_prompt,
+            prompt_rest,
+            output,
+            width,
+            height,
+            steps,
+            guidance,
+            seed,
+            batch,
+            frames,
+            fps,
+            clip_frames,
+            motion_tail,
+            audio,
+            no_audio,
+            audio_file,
+            video,
+            keyframe,
+            pipeline,
+            retake,
+            spatial_upscale,
+            temporal_upscale,
+            camera_control,
+            host,
+            format,
+            no_metadata,
+            preview,
+            local,
+            prompt,
+            frames_per_clip,
+            script,
+            dry_run,
+            gpus,
+            t5_variant,
+            qwen3_variant,
+            qwen2_variant,
+            qwen2_text_encoder_mode,
+            scheduler,
+            cfg_plus,
+            eager,
+            offload,
+            device_text_encoders,
+            device_transformer,
+            device_vae,
+            device_t5,
+            device_clip_l,
+            device_clip_g,
+            device_qwen,
+            lora,
+            lora_scale,
+            image,
+            strength,
+            mask,
+            control,
+            control_model,
+            control_scale,
+            negative_prompt,
+            no_negative,
+            expand,
+            no_expand,
+            expand_backend,
+            expand_model,
+            upscale: _upscale, // TODO: wire into generate pipeline for post-generation upscaling
+        } => {
+            if let Some(ref path) = script {
+                return commands::chain::run_from_script(
+                    path,
+                    host.clone(),
+                    output.clone(),
+                    local,
+                    dry_run,
+                    no_metadata,
+                    preview,
+                    gpus.clone(),
+                    t5_variant.clone(),
+                    qwen3_variant.clone(),
+                    qwen2_variant.clone(),
+                    qwen2_text_encoder_mode.clone(),
+                    eager,
+                    offload,
+                )
+                .await;
+            }
+
+            // Reject positional prompt + --prompt flag combo (Task 3.6).
+            if !prompt.is_empty() {
+                let config = mold_core::Config::load_or_default();
+                let has_positional_prompt = match model_or_prompt.as_deref() {
+                    Some(first) if mold_core::manifest::is_known_model(first, &config) => {
+                        !prompt_rest.is_empty()
+                    }
+                    Some(_) => true, // first positional isn't a model → it's prompt text
+                    None => !prompt_rest.is_empty(),
+                };
+                if has_positional_prompt {
+                    anyhow::bail!(
+                        "cannot combine positional prompt and --prompt; pick one or use --script"
+                    );
+                }
+            }
+
+            if prompt.len() > 1 {
+                return commands::chain::run_from_sugar(
+                    model_or_prompt.clone(),
+                    prompt.clone(),
+                    frames_per_clip,
+                    motion_tail,
+                    if audio {
+                        Some(true)
+                    } else if no_audio {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                    dry_run,
+                    host.clone(),
+                    output.clone(),
+                    local,
+                    no_metadata,
+                    preview,
+                    gpus.clone(),
+                    t5_variant.clone(),
+                    qwen3_variant.clone(),
+                    qwen2_variant.clone(),
+                    qwen2_text_encoder_mode.clone(),
+                    eager,
+                    offload,
+                )
+                .await;
+            }
+            // Fold single --prompt into prompt_rest when there's no positional prompt.
+            let prompt_rest = if prompt.len() == 1 && prompt_rest.is_empty() {
+                prompt.into_iter().collect()
+            } else {
+                prompt_rest
+            };
+            commands::run::run(
+                model_or_prompt,
+                prompt_rest,
+                output,
+                width,
+                height,
+                steps,
+                guidance,
+                seed,
+                batch,
+                frames,
+                fps,
+                clip_frames,
+                motion_tail,
+                audio,
+                no_audio,
+                audio_file,
+                video,
+                keyframe,
+                pipeline,
+                retake,
+                spatial_upscale,
+                temporal_upscale,
+                camera_control,
+                host,
+                format,
+                no_metadata,
+                preview,
+                local,
+                gpus,
+                t5_variant,
+                qwen3_variant,
+                qwen2_variant,
+                qwen2_text_encoder_mode,
+                scheduler,
+                cfg_plus,
+                eager,
+                offload,
+                commands::run::PlacementFlags {
+                    text_encoders: device_text_encoders,
+                    transformer: device_transformer,
+                    vae: device_vae,
+                    t5: device_t5,
+                    clip_l: device_clip_l,
+                    clip_g: device_clip_g,
+                    qwen: device_qwen,
+                },
+                lora,
+                lora_scale,
+                image,
+                strength,
+                mask,
+                control,
+                control_model,
+                control_scale,
+                negative_prompt,
+                no_negative,
+                expand,
+                no_expand,
+                expand_backend,
+                expand_model,
+            )
+            .await?;
+        }
+        Commands::Expand {
+            prompt,
+            model,
+            variations,
+            json,
+            backend,
+            expand_model,
+        } => {
+            commands::expand::run(
+                &prompt,
+                model.as_deref(),
+                variations,
+                json,
+                backend.as_deref(),
+                expand_model.as_deref(),
+            )
+            .await?;
+        }
+        Commands::Serve {
+            port,
+            bind,
+            models_dir,
+            gpus,
+            queue_size,
+            #[cfg(feature = "discord")]
+            discord,
+            #[cfg(feature = "mdns")]
+            no_mdns,
+            ..
+        } => {
+            #[cfg(feature = "discord")]
+            let discord_enabled = discord;
+            #[cfg(not(feature = "discord"))]
+            let discord_enabled = false;
+
+            // Opt out of advertising before the server reads MOLD_MDNS.
+            #[cfg(feature = "mdns")]
+            if no_mdns {
+                // SAFETY: set on the main thread before run_server spawns tasks.
+                unsafe { std::env::set_var("MOLD_MDNS", "0") };
+            }
+
+            commands::serve::run(port, &bind, models_dir, gpus, queue_size, discord_enabled)
+                .await?;
+        }
+        Commands::Mcp { host } => {
+            commands::mcp::run(host).await?;
+        }
+        Commands::Server { action } => match action {
+            ServerAction::Start {
+                port,
+                bind,
+                models_dir,
+                log_file,
+                #[cfg(feature = "mdns")]
+                no_mdns,
+            } => {
+                commands::server::run_start(
+                    port,
+                    &bind,
+                    models_dir,
+                    log_file,
+                    #[cfg(feature = "mdns")]
+                    no_mdns,
+                )
+                .await?;
+            }
+            ServerAction::Status => {
+                commands::server::run_status().await?;
+            }
+            ServerAction::Stop => {
+                commands::server::run_stop().await?;
+            }
+            #[cfg(feature = "mdns")]
+            ServerAction::Discover {
+                timeout_secs,
+                json,
+                probe,
+            } => {
+                commands::server::run_discover(timeout_secs, json, probe).await?;
+            }
+        },
+        Commands::Chain { action } => match action {
+            ChainSub::Validate { path } => commands::chain_validate::run(&path).await?,
+        },
+        Commands::Jobs { action } => {
+            let config = mold_core::Config::load_or_default();
+            commands::jobs::run(action, &config).await?;
+        }
+        Commands::Pull { model, skip_verify } => {
+            let opts = mold_core::download::PullOptions { skip_verify };
+            if model.starts_with("hf:") || model.starts_with("cv:") {
+                match resolve_catalog_id(&model).await? {
+                    CatalogIdResolution::Manifest(name) => {
+                        commands::pull::run(&name, &opts).await?
+                    }
+                    CatalogIdResolution::Recipe(entry) => {
+                        commands::pull::run_recipe(*entry, &opts).await?
+                    }
+                }
+            } else {
+                commands::pull::run(&model, &opts).await?;
+            }
+        }
+        Commands::Rm { models, force } => {
+            commands::rm::run(&models, force).await?;
+        }
+        Commands::List => {
+            commands::list::run().await?;
+        }
+        Commands::Stats { json } => {
+            commands::stats::run(json)?;
+        }
+        Commands::Clean { force, older_than } => {
+            commands::clean::run(force, older_than.as_deref())?;
+        }
+        Commands::Info { model, verify } => {
+            if let Some(model) = model {
+                commands::info::run(&model, verify)?;
+            } else {
+                if verify {
+                    eprintln!("{} --verify requires a model name", theme::prefix_error());
+                    return Err(AlreadyReported.into());
+                }
+                commands::info::run_overview().await?;
+            }
+        }
+        Commands::Default { model } => {
+            commands::default::run(model.as_deref())?;
+        }
+        Commands::Config { action, profile } => {
+            // Set `MOLD_PROFILE` for the duration of this command so every
+            // `Settings::new(db)` / `ModelPrefs::load(db, …)` picks up the
+            // flag automatically via `resolve_active_profile`.
+            if let Some(ref p) = profile {
+                std::env::set_var("MOLD_PROFILE", p);
+            }
+            match action {
+                ConfigAction::List { json } => commands::config::run_list(json)?,
+                ConfigAction::Get { key, raw } => commands::config::run_get(&key, raw)?,
+                ConfigAction::Set { key, value } => commands::config::run_set(&key, &value)?,
+                ConfigAction::Path => commands::config::run_path()?,
+                ConfigAction::Edit => commands::config::run_edit()?,
+                ConfigAction::Where { key } => commands::config::run_where(&key)?,
+                ConfigAction::Reset { key, all, yes } => {
+                    commands::config::run_reset(key.as_deref(), all, yes)?
+                }
+            }
+        }
+        Commands::Runpod { action } => match action {
+            RunpodAction::Doctor => commands::runpod::run_doctor().await?,
+            RunpodAction::Gpus { all, json } => commands::runpod::run_gpus(json, all).await?,
+            RunpodAction::Datacenters { gpu, json } => {
+                commands::runpod::run_datacenters(gpu, json).await?
+            }
+            RunpodAction::NetworkVolume { action } => match action {
+                RunpodNetworkVolumeAction::List { json } => {
+                    commands::runpod::run_network_volume_list(json).await?
+                }
+                RunpodNetworkVolumeAction::Get { volume_id, json } => {
+                    commands::runpod::run_network_volume_get(volume_id, json).await?
+                }
+                RunpodNetworkVolumeAction::Create {
+                    name,
+                    size,
+                    datacenter,
+                    json,
+                } => {
+                    commands::runpod::run_network_volume_create(name, size, datacenter, json)
+                        .await?
+                }
+                RunpodNetworkVolumeAction::Update {
+                    volume_id,
+                    name,
+                    size,
+                    json,
+                } => {
+                    commands::runpod::run_network_volume_update(volume_id, name, size, json).await?
+                }
+                RunpodNetworkVolumeAction::Delete { volume_id, json } => {
+                    commands::runpod::run_network_volume_delete(volume_id, json).await?
+                }
+            },
+            RunpodAction::List { json } => commands::runpod::run_list(json).await?,
+            RunpodAction::Get { pod_id, json } => commands::runpod::run_get(pod_id, json).await?,
+            RunpodAction::Create {
+                name,
+                gpu,
+                datacenter,
+                cloud,
+                disk,
+                volume,
+                image_tag,
+                model,
+                hf_token,
+                network_volume,
+                dry_run,
+                json,
+            } => {
+                use std::str::FromStr;
+                let cloud_type = commands::runpod::CloudType::from_str(&cloud)?;
+                let opts = commands::runpod::CreateOptions {
+                    name,
+                    gpu,
+                    datacenter,
+                    cloud: cloud_type,
+                    volume_gb: volume,
+                    disk_gb: disk,
+                    image_tag,
+                    model,
+                    hf_token,
+                    network_volume_id: network_volume,
+                    dry_run,
+                    json,
+                };
+                commands::runpod::run_create(opts).await?
+            }
+            RunpodAction::Stop { pod_id, json } => commands::runpod::run_stop(pod_id, json).await?,
+            RunpodAction::Start { pod_id, json } => {
+                commands::runpod::run_start(pod_id, json).await?
+            }
+            RunpodAction::Delete {
+                pod_id,
+                force,
+                json,
+            } => commands::runpod::run_delete(pod_id, force, json).await?,
+            RunpodAction::Connect { pod_id, check } => {
+                commands::runpod::run_connect(pod_id, check).await?
+            }
+            RunpodAction::Logs { pod_id, follow } => {
+                commands::runpod::run_logs(pod_id, follow).await?
+            }
+            RunpodAction::Usage { since, json } => commands::runpod::run_usage(since, json).await?,
+            RunpodAction::Run {
+                prompt,
+                model,
+                output_dir,
+                keep,
+                seed,
+                steps,
+                width,
+                height,
+                gpu,
+                datacenter,
+                network_volume,
+                wait_timeout,
+                hf_token,
+            } => {
+                let create = commands::runpod::CreateOptions {
+                    name: None,
+                    gpu,
+                    datacenter,
+                    cloud: commands::runpod::CloudType::Secure,
+                    volume_gb: 50,
+                    disk_gb: 20,
+                    image_tag: None,
+                    model: model.clone(),
+                    hf_token,
+                    network_volume_id: network_volume,
+                    dry_run: false,
+                    json: false,
+                };
+                let opts = commands::runpod::RunOptions {
+                    prompt,
+                    model,
+                    output_dir,
+                    keep,
+                    seed,
+                    steps,
+                    width,
+                    height,
+                    create,
+                    wait_ready_timeout_secs: wait_timeout,
+                };
+                commands::runpod::run_run(opts).await?
+            }
+        },
+        Commands::Lambda { action } => match action {
+            LambdaAction::Doctor => commands::lambda::run_doctor().await?,
+            LambdaAction::Availability { json } => commands::lambda::run_availability(json).await?,
+            LambdaAction::Deploy {
+                instance_type,
+                region,
+                new,
+                dry_run,
+                json,
+                forward_secrets,
+                model,
+                open_browser,
+            } => {
+                commands::lambda::run_deploy(commands::lambda::DeployOptions {
+                    instance_type,
+                    region,
+                    new,
+                    dry_run,
+                    json,
+                    forward_secrets,
+                    model,
+                    open_browser,
+                })
+                .await?
+            }
+            LambdaAction::Status { json } => commands::lambda::run_status(json).await?,
+            LambdaAction::Logs { follow } => commands::lambda::run_logs(follow).await?,
+            LambdaAction::Tunnel { local_port } => commands::lambda::run_tunnel(local_port).await?,
+            LambdaAction::Ssh => commands::lambda::run_ssh().await?,
+            LambdaAction::Filesystems { json } => commands::lambda::run_filesystems(json).await?,
+            LambdaAction::Terminate { json } => commands::lambda::run_terminate(json).await?,
+            LambdaAction::Reset {
+                to_zero,
+                confirm,
+                json,
+            } => {
+                if !to_zero {
+                    anyhow::bail!("use `mold lambda reset --to-zero` to confirm the reset scope");
+                }
+                commands::lambda::run_reset_to_zero(confirm, json).await?
+            }
+        },
+        Commands::Unload => {
+            commands::unload::run().await?;
+        }
+        Commands::Ps => {
+            commands::ps::run().await?;
+        }
+        Commands::Gpu { action } => match action {
+            GpuAction::List { json } => commands::gpu::list(json).await?,
+            GpuAction::Disable { device } => commands::gpu::set(&device, false).await?,
+            GpuAction::Enable { device } => commands::gpu::set(&device, true).await?,
+        },
+        Commands::Version => {
+            println!("mold {}", mold_core::build_info::version_string());
+        }
+        Commands::Update {
+            check,
+            force,
+            version,
+        } => {
+            commands::update::run(check, force, version).await?;
+        }
+        #[cfg(feature = "discord")]
+        Commands::Discord => {
+            commands::discord::run().await?;
+        }
+        #[cfg(feature = "tui")]
+        Commands::Tui { host, local } => {
+            mold_tui::run_tui(host, local).await?;
+        }
+        Commands::Upscale {
+            image,
+            model,
+            output,
+            format,
+            tile_size,
+            host,
+            local,
+            preview,
+        } => {
+            commands::upscale::run(
+                image, model, output, format, tile_size, host, local, preview,
+            )
+            .await?;
+        }
+        Commands::Completions { shell } => {
+            generate_completions(&shell)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Generate shell completion script.
+///
+/// For zsh: custom script that separates flags from positional candidates so
+/// `mold run <TAB>` shows only model names, while `mold run --<TAB>` shows flags.
+/// For other shells: delegates to clap_complete's dynamic registration.
+fn generate_completions(shell: &str) -> anyhow::Result<()> {
+    if shell == "zsh" {
+        let bin = std::env::args()
+            .next()
+            .unwrap_or_else(|| "mold".to_string());
+        print!(
+            r##"#compdef mold
+function _clap_dynamic_completer_mold() {{
+    local _CLAP_COMPLETE_INDEX=$(expr $CURRENT - 1)
+    local _CLAP_IFS=$'\n'
+
+    # File-path flags: fall back to zsh native _files for tilde expansion,
+    # directory traversal, and proper path completion.
+    local prev_word="${{words[$(( CURRENT - 1 ))]}}"
+    case "$prev_word" in
+        --lora|--image|-i|--mask|--control|--output|-o)
+            _files
+            return
+            ;;
+        --control-model|--models-dir)
+            _files -/
+            return
+            ;;
+    esac
+
+    local completions=("${{(@f)$( \
+        _CLAP_IFS="$_CLAP_IFS" \
+        _CLAP_COMPLETE_INDEX="$_CLAP_COMPLETE_INDEX" \
+        COMPLETE="zsh" \
+        {bin} -- "${{words[@]}}" 2>/dev/null \
+    )}}")
+
+    if [[ -n $completions ]]; then
+        local -a flags=()
+        local -a values=()
+        local completion
+        for completion in $completions; do
+            local value="${{completion%%:*}}"
+            if [[ "$value" == -* ]]; then
+                flags+=("$completion")
+            elif [[ "$value" == */ ]]; then
+                local dir_no_slash="${{value%/}}"
+                if [[ "$completion" == *:* ]]; then
+                    local desc="${{completion#*:}}"
+                    values+=("$dir_no_slash:$desc")
+                else
+                    values+=("$dir_no_slash")
+                fi
+            else
+                values+=("$completion")
+            fi
+        done
+
+        if [[ "${{words[$CURRENT]}}" == -* ]]; then
+            [[ -n $flags ]] && _describe 'options' flags
+        else
+            [[ -n $values ]] && _describe 'values' values
+        fi
+    fi
+}}
+
+compdef _clap_dynamic_completer_mold mold
+"##,
+            bin = bin,
+        );
+        return Ok(());
+    }
+
+    let shells = clap_complete::env::Shells::builtins();
+    let completer = match shells.completer(shell) {
+        Some(c) => c,
+        None => {
+            let names: Vec<_> = shells.names().collect();
+            anyhow::bail!(
+                "unknown shell '{}', expected one of: {}",
+                shell,
+                names.join(", ")
+            );
+        }
+    };
+    let bin = std::env::args()
+        .next()
+        .unwrap_or_else(|| "mold".to_string());
+    completer.write_registration("COMPLETE", "mold", "mold", &bin, &mut std::io::stdout())?;
+    Ok(())
+}
+
+/// Result of resolving a `hf:` / `cv:` catalog id. HF entries map onto
+/// an existing manifest model name (the manifest path takes it from
+/// there); Civitai single-file checkpoints carry a recipe the CLI
+/// fetches directly. `Recipe` boxes the entry because `CatalogEntry`
+/// is several hundred bytes.
+pub enum CatalogIdResolution {
+    /// HF entry — pull through the existing manifest path with this name.
+    Manifest(String),
+    /// Civitai entry — pull companions then fetch each `download_recipe`
+    /// file directly into `MOLD_MODELS_DIR/<sanitized-id>/`.
+    Recipe(Box<mold_catalog::entry::CatalogEntry>),
+}
+
+/// Resolve a catalog ID via live HF/Civitai lookup. HF entries return
+/// `Manifest(source_id)` (the existing manifest path knows what to do
+/// with the repo id); Civitai entries return `Recipe(entry)` so the
+/// caller can drive the recipe-fetcher with companion-first ordering.
+pub async fn resolve_catalog_id(id: &str) -> anyhow::Result<CatalogIdResolution> {
+    if let Some(repo_id) = id.strip_prefix("hf:") {
+        // HF: defer to the manifest path. We don't need a live fetch to
+        // know the repo id — that's what the user typed. The manifest
+        // registry is the authority on which HF repos this build can
+        // pull.
+        return Ok(CatalogIdResolution::Manifest(repo_id.to_string()));
+    }
+    let entry = catalog_bridge::lookup_catalog_entry_live(id).await?;
+    if !entry.supported {
+        anyhow::bail!("catalog entry is not supported by this build of mold");
+    }
+    Ok(CatalogIdResolution::Recipe(Box::new(entry)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::ENV_LOCK;
+    use clap::Parser;
+
+    /// Parse CLI args from a vector (simulates command-line invocation).
+    fn parse(args: &[&str]) -> Cli {
+        Cli::parse_from(std::iter::once("mold").chain(args.iter().copied()))
+    }
+
+    /// Try to parse CLI args, returning the clap error on failure.
+    fn try_parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("mold").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn run_parses_model_and_prompt() {
+        let cli = parse(&["run", "flux-dev:q4", "a", "red", "apple"]);
+        match cli.command {
+            Commands::Run {
+                model_or_prompt,
+                prompt_rest,
+                ..
+            } => {
+                assert_eq!(model_or_prompt.as_deref(), Some("flux-dev:q4"));
+                assert_eq!(prompt_rest, vec!["a", "red", "apple"]);
+            }
+            _ => panic!("expected Run command"),
+        }
+    }
+
+    #[test]
+    fn serve_reads_explicit_none_from_mold_gpus() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os("MOLD_GPUS");
+        std::env::set_var("MOLD_GPUS", "none");
+
+        let cli = parse(&["serve"]);
+
+        match previous {
+            Some(value) => std::env::set_var("MOLD_GPUS", value),
+            None => std::env::remove_var("MOLD_GPUS"),
+        }
+        match cli.command {
+            Commands::Serve { gpus, .. } => assert_eq!(gpus.as_deref(), Some("none")),
+            _ => panic!("expected Serve command"),
+        }
+    }
+
+    #[test]
+    fn run_seed_before_prompt() {
+        let cli = parse(&["run", "model", "--seed", "42", "a", "cat"]);
+        match cli.command {
+            Commands::Run { seed, .. } => assert_eq!(seed, Some(42)),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_seed_after_prompt() {
+        let cli = parse(&["run", "model", "a", "cat", "--seed", "42"]);
+        match cli.command {
+            Commands::Run { seed, .. } => assert_eq!(seed, Some(42)),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_steps_after_prompt() {
+        let cli = parse(&["run", "model", "a", "cat", "--steps", "20"]);
+        match cli.command {
+            Commands::Run { steps, .. } => assert_eq!(steps, Some(20)),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_pipeline_uses_typed_value_enum() {
+        let cli = parse(&[
+            "run",
+            "ltx-2-19b-distilled:fp8",
+            "a clip",
+            "--pipeline",
+            "two-stage-hq",
+        ]);
+        match cli.command {
+            Commands::Run { pipeline, .. } => {
+                assert_eq!(pipeline, Some(Ltx2PipelineArg::TwoStageHq));
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_pipeline_rejects_unknown_value_at_parse_time() {
+        let err = match try_parse(&[
+            "run",
+            "ltx-2-19b-distilled:fp8",
+            "a clip",
+            "--pipeline",
+            "unknown",
+        ]) {
+            Ok(_) => panic!("expected invalid pipeline value"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("invalid value 'unknown'"), "got: {msg}");
+        assert!(msg.contains("two-stage-hq"), "got: {msg}");
+    }
+
+    #[test]
+    fn run_width_height() {
+        let cli = parse(&["run", "model", "--width", "512", "--height", "768", "test"]);
+        match cli.command {
+            Commands::Run { width, height, .. } => {
+                assert_eq!(width, Some(512));
+                assert_eq!(height, Some(768));
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_guidance() {
+        let cli = parse(&["run", "model", "test", "--guidance", "7.5"]);
+        match cli.command {
+            Commands::Run { guidance, .. } => assert_eq!(guidance, Some(7.5)),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_audio_flags_conflict() {
+        let err = try_parse(&["run", "ltx-2.3-22b-distilled:fp8", "--audio", "--no-audio"])
+            .err()
+            .expect("conflicting audio flags should fail");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn run_qwen2_text_encoder_mode() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cli = parse(&[
+            "run",
+            "qwen-image:q2",
+            "test",
+            "--qwen2-text-encoder-mode",
+            "cpu-stage",
+        ]);
+        match cli.command {
+            Commands::Run {
+                qwen2_text_encoder_mode,
+                ..
+            } => assert_eq!(qwen2_text_encoder_mode.as_deref(), Some("cpu-stage")),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_qwen2_variant() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cli = parse(&["run", "qwen-image:q2", "test", "--qwen2-variant", "q6"]);
+        match cli.command {
+            Commands::Run { qwen2_variant, .. } => {
+                assert_eq!(qwen2_variant.as_deref(), Some("q6"))
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_format_jpeg() {
+        let cli = parse(&["run", "model", "test", "--format", "jpeg"]);
+        match cli.command {
+            Commands::Run { format, .. } => assert_eq!(format, OutputFormat::Jpeg),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_batch() {
+        let cli = parse(&["run", "model", "test", "--batch", "4"]);
+        match cli.command {
+            Commands::Run { batch, .. } => assert_eq!(batch, 4),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_output_flag() {
+        let cli = parse(&["run", "model", "test", "-o", "/tmp/out.png"]);
+        match cli.command {
+            Commands::Run { output, .. } => assert_eq!(output.as_deref(), Some("/tmp/out.png")),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_local_flag() {
+        let cli = parse(&["run", "model", "test", "--local"]);
+        match cli.command {
+            Commands::Run { local, .. } => assert!(local),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_eager_flag() {
+        let cli = parse(&["run", "model", "test", "--eager"]);
+        match cli.command {
+            Commands::Run { eager, .. } => assert!(eager),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_offload_flag() {
+        let cli = parse(&["run", "model", "test", "--offload"]);
+        match cli.command {
+            Commands::Run { offload, .. } => assert!(offload),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_all_flags_combined() {
+        let cli = parse(&[
+            "run",
+            "model",
+            "a complex prompt with many words",
+            "--seed",
+            "99",
+            "--steps",
+            "10",
+            "--width",
+            "512",
+            "--height",
+            "768",
+            "--guidance",
+            "4.0",
+            "--format",
+            "jpeg",
+            "--batch",
+            "2",
+            "-o",
+            "/tmp/test.jpg",
+            "--local",
+            "--eager",
+        ]);
+        match cli.command {
+            Commands::Run {
+                seed,
+                steps,
+                width,
+                height,
+                guidance,
+                format,
+                no_metadata,
+                batch,
+                output,
+                local,
+                eager,
+                ..
+            } => {
+                assert_eq!(seed, Some(99));
+                assert_eq!(steps, Some(10));
+                assert_eq!(width, Some(512));
+                assert_eq!(height, Some(768));
+                assert_eq!(guidance, Some(4.0));
+                assert_eq!(format, OutputFormat::Jpeg);
+                assert!(!no_metadata);
+                assert_eq!(batch, 2);
+                assert_eq!(output.as_deref(), Some("/tmp/test.jpg"));
+                assert!(local);
+                assert!(eager);
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_defaults_when_no_flags() {
+        let cli = parse(&["run", "model", "test"]);
+        match cli.command {
+            Commands::Run {
+                seed,
+                steps,
+                width,
+                height,
+                guidance,
+                format,
+                no_metadata,
+                batch,
+                output,
+                local,
+                eager,
+                ..
+            } => {
+                assert_eq!(seed, None);
+                assert_eq!(steps, None);
+                assert_eq!(width, None);
+                assert_eq!(height, None);
+                assert_eq!(guidance, None);
+                assert_eq!(format, OutputFormat::Png);
+                assert!(!no_metadata);
+                assert_eq!(batch, 1);
+                assert_eq!(output, None);
+                assert!(!local);
+                assert!(!eager);
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_batch_zero_rejected() {
+        let result = try_parse(&["run", "model", "test", "--batch", "0"]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn run_batch_large_accepted() {
+        let cli = parse(&["run", "model", "test", "--batch", "100"]);
+        match cli.command {
+            Commands::Run { batch, .. } => assert_eq!(batch, 100),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_format_invalid_rejected() {
+        let result = try_parse(&["run", "model", "test", "--format", "bmp"]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn run_format_gif_accepted() {
+        // "gif" is in the new format list [png, jpeg, gif, apng, webp, mp4]
+        let cli = parse(&["run", "model", "test", "--format", "gif"]);
+        match cli.command {
+            Commands::Run { format, .. } => assert_eq!(format, OutputFormat::Gif),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_no_metadata_flag() {
+        let cli = parse(&["run", "model", "test", "--no-metadata"]);
+        match cli.command {
+            Commands::Run { no_metadata, .. } => assert!(no_metadata),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_preview_flag() {
+        let cli = parse(&["run", "model", "test", "--preview"]);
+        match cli.command {
+            Commands::Run { preview, .. } => assert!(preview),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_preview_default_false() {
+        let cli = parse(&["run", "model", "test"]);
+        match cli.command {
+            Commands::Run { preview, .. } => assert!(!preview),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_image_flag() {
+        let cli = parse(&["run", "model", "test", "--image", "photo.png"]);
+        match cli.command {
+            Commands::Run { image, .. } => assert_eq!(image, vec!["photo.png"]),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_image_stdin() {
+        let cli = parse(&["run", "model", "test", "--image", "-"]);
+        match cli.command {
+            Commands::Run { image, .. } => assert_eq!(image, vec!["-"]),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_image_short_flag() {
+        let cli = parse(&["run", "model", "test", "-i", "input.jpg"]);
+        match cli.command {
+            Commands::Run { image, .. } => assert_eq!(image, vec!["input.jpg"]),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_strength_flag() {
+        let cli = parse(&["run", "model", "test", "--strength", "0.5"]);
+        match cli.command {
+            Commands::Run { strength, .. } => assert_eq!(strength, 0.5),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_strength_default() {
+        let cli = parse(&["run", "model", "test"]);
+        match cli.command {
+            Commands::Run { strength, .. } => assert_eq!(strength, 0.75),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_image_defaults_none() {
+        let cli = parse(&["run", "model", "test"]);
+        match cli.command {
+            Commands::Run { image, .. } => assert!(image.is_empty()),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_image_flag_repeats() {
+        let cli = parse(&[
+            "run", "model", "test", "--image", "a.png", "--image", "b.png",
+        ]);
+        match cli.command {
+            Commands::Run { image, .. } => assert_eq!(image, vec!["a.png", "b.png"]),
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn default_no_args_parses() {
+        let cli = parse(&["default"]);
+        match cli.command {
+            Commands::Default { model } => {
+                assert!(model.is_none());
+            }
+            _ => panic!("expected Default"),
+        }
+    }
+
+    #[test]
+    fn default_with_model_parses() {
+        let cli = parse(&["default", "flux-dev:q4"]);
+        match cli.command {
+            Commands::Default { model } => {
+                assert_eq!(model.as_deref(), Some("flux-dev:q4"));
+            }
+            _ => panic!("expected Default"),
+        }
+    }
+
+    #[test]
+    fn info_no_args_parses() {
+        let cli = parse(&["info"]);
+        match cli.command {
+            Commands::Info { model, verify } => {
+                assert!(model.is_none());
+                assert!(!verify);
+            }
+            _ => panic!("expected Info"),
+        }
+    }
+
+    #[test]
+    fn info_with_model_parses() {
+        let cli = parse(&["info", "flux-schnell"]);
+        match cli.command {
+            Commands::Info { model, verify } => {
+                assert_eq!(model.as_deref(), Some("flux-schnell"));
+                assert!(!verify);
+            }
+            _ => panic!("expected Info"),
+        }
+    }
+
+    #[test]
+    fn info_verify_with_model_parses() {
+        let cli = parse(&["info", "flux-schnell", "--verify"]);
+        match cli.command {
+            Commands::Info { model, verify } => {
+                assert_eq!(model.as_deref(), Some("flux-schnell"));
+                assert!(verify);
+            }
+            _ => panic!("expected Info"),
+        }
+    }
+
+    // ── stats tests ─────────────────────────────────────────────────────
+
+    #[test]
+    fn stats_parses() {
+        let cli = parse(&["stats"]);
+        match cli.command {
+            Commands::Stats { json } => assert!(!json),
+            _ => panic!("expected Stats"),
+        }
+    }
+
+    #[test]
+    fn stats_json_flag() {
+        let cli = parse(&["stats", "--json"]);
+        match cli.command {
+            Commands::Stats { json } => assert!(json),
+            _ => panic!("expected Stats"),
+        }
+    }
+
+    // ── clean tests ─────────────────────────────────────────────────────
+
+    #[test]
+    fn clean_parses() {
+        let cli = parse(&["clean"]);
+        match cli.command {
+            Commands::Clean { force, older_than } => {
+                assert!(!force);
+                assert!(older_than.is_none());
+            }
+            _ => panic!("expected Clean"),
+        }
+    }
+
+    #[test]
+    fn clean_force_flag() {
+        let cli = parse(&["clean", "--force"]);
+        match cli.command {
+            Commands::Clean { force, older_than } => {
+                assert!(force);
+                assert!(older_than.is_none());
+            }
+            _ => panic!("expected Clean"),
+        }
+    }
+
+    #[test]
+    fn clean_older_than_flag() {
+        let cli = parse(&["clean", "--older-than", "30d"]);
+        match cli.command {
+            Commands::Clean { force, older_than } => {
+                assert!(!force);
+                assert_eq!(older_than.as_deref(), Some("30d"));
+            }
+            _ => panic!("expected Clean"),
+        }
+    }
+
+    #[test]
+    fn clean_older_than_and_force() {
+        let cli = parse(&["clean", "--older-than", "7d", "--force"]);
+        match cli.command {
+            Commands::Clean { force, older_than } => {
+                assert!(force);
+                assert_eq!(older_than.as_deref(), Some("7d"));
+            }
+            _ => panic!("expected Clean"),
+        }
+    }
+
+    #[test]
+    fn run_frames_flag() {
+        let cli = parse(&["run", "model", "test", "--frames", "25"]);
+        match cli.command {
+            Commands::Run { frames, fps, .. } => {
+                assert_eq!(frames, Some(25));
+                assert_eq!(fps, None);
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_fps_flag() {
+        let cli = parse(&["run", "model", "test", "--frames", "17", "--fps", "30"]);
+        match cli.command {
+            Commands::Run { frames, fps, .. } => {
+                assert_eq!(frames, Some(17));
+                assert_eq!(fps, Some(30));
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_fps_without_frames() {
+        let cli = parse(&["run", "model", "test", "--fps", "15"]);
+        match cli.command {
+            Commands::Run { frames, fps, .. } => {
+                assert_eq!(frames, None);
+                assert_eq!(fps, Some(15));
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_chain_flags_parse() {
+        let cli = parse(&[
+            "run",
+            "ltx-2-19b-distilled:fp8",
+            "a cat",
+            "--frames",
+            "200",
+            "--clip-frames",
+            "97",
+            "--motion-tail",
+            "4",
+        ]);
+        match cli.command {
+            Commands::Run {
+                frames,
+                clip_frames,
+                motion_tail,
+                ..
+            } => {
+                assert_eq!(frames, Some(200));
+                assert_eq!(clip_frames, Some(97));
+                assert_eq!(motion_tail, 4);
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    #[test]
+    fn run_motion_tail_defaults_to_seventeen() {
+        let cli = parse(&["run", "ltx-2-19b-distilled:fp8", "a cat", "--frames", "200"]);
+        match cli.command {
+            Commands::Run {
+                motion_tail,
+                clip_frames,
+                ..
+            } => {
+                assert_eq!(
+                    motion_tail, 17,
+                    "default motion tail must be 17 frames (three LTX-2 latent frames: causal + two continuation)"
+                );
+                assert_eq!(clip_frames, None);
+            }
+            _ => panic!("expected Run"),
+        }
+    }
+
+    // --- Regression test for issue #190: --version includes git SHA ---
+
+    #[test]
+    fn version_flag_includes_git_sha() {
+        // Regression: `mold --version` used bare `#[command(version)]` which only
+        // printed CARGO_PKG_VERSION without the git SHA. Now it uses
+        // `mold_core::build_info::FULL_VERSION` to match `mold version`.
+        let cmd = Cli::command();
+        let version = cmd.get_version().expect("version should be set");
+        assert_eq!(
+            version,
+            mold_core::build_info::FULL_VERSION,
+            "--version should match FULL_VERSION"
+        );
+        // Verify it matches the runtime version_string() too
+        assert_eq!(
+            version,
+            mold_core::build_info::version_string(),
+            "--version should match `mold version` output"
+        );
+    }
+}

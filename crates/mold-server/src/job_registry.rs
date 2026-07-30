@@ -1,0 +1,1253 @@
+//! Server-side ledger of in-flight generation jobs.
+//!
+//! The web UI tracks each "Generate" click as a card in `useGenerateStream`
+//! and relies on the SSE stream as the only signal that the work is still
+//! happening. When that stream silently drops (network blip, proxy idle
+//! timeout, server restart, browser tab suspended past keepalive), the card
+//! gets stuck `running` forever because no terminal event arrives.
+//!
+//! `JobRegistry` is the server's authoritative list of "things still owed an
+//! output" — every job between `submit()` and worker completion. The new
+//! `GET /api/queue` endpoint exposes this list so the SPA can poll it and
+//! dead-letter cards whose server-assigned `id` is no longer present.
+//!
+//! The registry deliberately doesn't track *completed* jobs — the gallery DB
+//! is the source of truth for those. Anything in here is currently queued or
+//! actively running on some worker.
+
+use crate::events::EventBroadcaster;
+use mold_core::ServerEvent;
+use serde::Serialize;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
+
+/// Wire-facing job state. Mirrors the actual lifecycle:
+///
+/// - `queued` — accepted by `submit()`, sitting in the channel awaiting a
+///   dispatcher decision OR the dispatcher is mid-retry across workers.
+/// - `running` — handed off to a GPU worker thread; flipping happens when
+///   the worker pulls the job off its channel and starts loading / inferring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JobLifecycle {
+    Queued,
+    Running,
+}
+
+/// One row in the `GET /api/queue` response.
+///
+/// `position` is the 0-based index in the registry's dispatch-priority order
+/// at the time of the snapshot — 0 is at the head (about to be dispatched, or
+/// already running on a worker), N-1 is last in line. It starts as insertion
+/// order but a `PATCH /api/queue/:id {position}` reorder moves a job within it,
+/// and it shifts as earlier jobs finish and drop out. The dispatch loops align
+/// their lookahead buffer to this order, so it reflects real execution order,
+/// not just the reported snapshot.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct JobEntry {
+    pub id: String,
+    pub model: String,
+    pub state: JobLifecycle,
+    pub started_at_unix_ms: u64,
+    pub position: usize,
+    /// GPU ordinal currently running this job (`null` for queued rows).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<usize>,
+    /// Preferred GPU ordinal for queued jobs (`None` means Auto).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_gpu: Option<usize>,
+    /// Whether the submitted request pinned a seed. Additive — `metadata`'s
+    /// required seed field can't distinguish an explicit 0 from unpinned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed_pinned: Option<bool>,
+    /// The submitted request's parameters, metadata-shaped so any client can
+    /// inspect a queued job and reuse its settings. Additive — absent on
+    /// older servers; never carries image payloads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Object)]
+    pub metadata: Option<Box<mold_core::OutputMetadata>>,
+}
+
+/// Whole-queue listing returned by `GET /api/queue`. Wrapped in a struct so
+/// the response can grow extra fields (totals, byte counts, etc.) without a
+/// breaking change.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct QueueListing {
+    pub entries: Vec<JobEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<mold_core::QueuePlan>,
+}
+
+#[derive(Debug, Clone)]
+struct EntryInternal {
+    id: String,
+    model: String,
+    state: JobLifecycle,
+    started_at_unix_ms: u64,
+    gpu: Option<usize>,
+    target_gpu: Option<usize>,
+    seed_pinned: Option<bool>,
+    metadata: Option<Box<mold_core::OutputMetadata>>,
+    /// Cancellation signal for `DELETE /api/queue/:id`. The submitting
+    /// handler holds the clone returned by `register*()` and selects on
+    /// `notified()` alongside the job's result channel; `cancel_queued`
+    /// fires `notify_one()` so the permit survives even when the cancel
+    /// lands before the waiter starts awaiting.
+    cancel: Arc<Notify>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetGpuUpdateError {
+    NotFound,
+    AlreadyRunning,
+}
+
+/// Why a `DELETE /api/queue/:id` cancel attempt was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedJobCancelError {
+    NotFound,
+    AlreadyRunning,
+}
+
+/// Why a `PATCH /api/queue/:id` `position` reorder was rejected. Same shape as
+/// the target-gpu/cancel errors — only queued jobs are movable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueReorderError {
+    NotFound,
+    AlreadyRunning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchClaimError {
+    NotFound,
+    NotQueued,
+}
+
+#[derive(Debug)]
+pub(crate) enum DispatchAttemptError<T> {
+    Claim(DispatchClaimError, T),
+    Transport(T),
+}
+
+/// The registry itself. Construct via `JobRegistry::new` and share through
+/// `AppState`. All mutation is fire-and-forget — if the inner lock is
+/// poisoned (extremely unlikely in practice) we recover from the inner
+/// state rather than propagating the panic into the dispatcher hot path.
+pub struct JobRegistry {
+    inner: RwLock<Vec<EntryInternal>>,
+    batch_parents: RwLock<HashMap<String, BatchParentEntry>>,
+    mutation_sequence: AtomicU64,
+    mutation_notify: Arc<Notify>,
+    /// Optional lifecycle broadcast (`GET /api/events`). Emitting from the
+    /// registry — rather than each call site — guarantees every submit /
+    /// promote / terminal path produces exactly one event. `None` keeps
+    /// event-less construction (tests) cheap.
+    events: Option<Arc<EventBroadcaster>>,
+}
+
+#[derive(Clone)]
+struct BatchParentEntry {
+    children: BTreeSet<String>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+/// Cheap-cloneable handle. Workers and routes pass this around by value.
+pub type SharedJobRegistry = Arc<JobRegistry>;
+
+impl JobRegistry {
+    pub fn new() -> SharedJobRegistry {
+        Arc::new(Self {
+            inner: RwLock::new(Vec::new()),
+            batch_parents: RwLock::new(HashMap::new()),
+            mutation_sequence: AtomicU64::new(0),
+            mutation_notify: Arc::new(Notify::new()),
+            events: None,
+        })
+    }
+
+    /// Like [`JobRegistry::new`] but mirrors every lifecycle change onto the
+    /// server-wide event broadcast.
+    pub fn with_events(events: Arc<EventBroadcaster>) -> SharedJobRegistry {
+        Arc::new(Self {
+            inner: RwLock::new(Vec::new()),
+            batch_parents: RwLock::new(HashMap::new()),
+            mutation_sequence: AtomicU64::new(0),
+            mutation_notify: Arc::new(Notify::new()),
+            events: Some(events),
+        })
+    }
+
+    /// Publish outside the registry lock — callers must have dropped the
+    /// write guard first so a slow broadcast can never extend the critical
+    /// section.
+    fn emit(&self, event: ServerEvent) {
+        if let Some(events) = &self.events {
+            events.publish(event);
+        }
+    }
+
+    /// Insert a freshly-submitted job at the tail in `Queued` state.
+    /// Returns the job's cancellation signal — see `register_with_target_gpu`.
+    pub fn register(&self, id: impl Into<String>, model: impl Into<String>) -> Arc<Notify> {
+        self.register_with_target_gpu(id, model, None)
+    }
+
+    /// Insert a freshly-submitted job with an optional queued lane target.
+    ///
+    /// Returns the job's cancellation signal. The submitting handler must
+    /// hold it and select on `notified()` alongside the result channel —
+    /// `cancel_queued` resolves it when `DELETE /api/queue/:id` removes the
+    /// entry. Callers that never wait (tests poking the registry directly)
+    /// can drop the handle.
+    pub fn register_with_target_gpu(
+        &self,
+        id: impl Into<String>,
+        model: impl Into<String>,
+        target_gpu: Option<usize>,
+    ) -> Arc<Notify> {
+        self.register_job(id, model, target_gpu, None, None)
+    }
+
+    /// Full-form insert: `register_with_target_gpu` plus the request's
+    /// metadata so `GET /api/queue` can expose the job's settings.
+    pub fn register_job(
+        &self,
+        id: impl Into<String>,
+        model: impl Into<String>,
+        target_gpu: Option<usize>,
+        seed_pinned: Option<bool>,
+        metadata: Option<Box<mold_core::OutputMetadata>>,
+    ) -> Arc<Notify> {
+        let started_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let id = id.into();
+        let model = model.into();
+        let cancel = Arc::new(Notify::new());
+        {
+            let mut entries = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            entries.push(EntryInternal {
+                id: id.clone(),
+                model: model.clone(),
+                state: JobLifecycle::Queued,
+                started_at_unix_ms,
+                gpu: None,
+                target_gpu,
+                seed_pinned,
+                metadata,
+                cancel: cancel.clone(),
+            });
+        }
+        self.mark_mutated();
+        self.emit(ServerEvent::JobQueued { id, model });
+        cancel
+    }
+
+    /// Create the one public cancellation authority for a server-owned batch.
+    pub fn register_batch_parent(
+        &self,
+        parent_id: impl Into<String>,
+    ) -> tokio_util::sync::CancellationToken {
+        let parent_id = parent_id.into();
+        let token = tokio_util::sync::CancellationToken::new();
+        self.batch_parents
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                parent_id,
+                BatchParentEntry {
+                    children: BTreeSet::new(),
+                    cancel: token.clone(),
+                },
+            );
+        token
+    }
+
+    pub fn register_batch_child(&self, parent_id: &str, child_id: &str) -> bool {
+        let mut parents = self
+            .batch_parents
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(parent) = parents.get_mut(parent_id) else {
+            return false;
+        };
+        if parent.cancel.is_cancelled() {
+            return false;
+        }
+        parent.children.insert(child_id.to_string());
+        true
+    }
+
+    pub fn unregister_batch_child(&self, parent_id: &str, child_id: &str) {
+        if let Some(parent) = self
+            .batch_parents
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .get_mut(parent_id)
+        {
+            parent.children.remove(child_id);
+        }
+    }
+
+    #[cfg(test)]
+    fn batch_child_count(&self, parent_id: &str) -> Option<usize> {
+        self.batch_parents
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(parent_id)
+            .map(|parent| parent.children.len())
+    }
+
+    /// Close cancellation admission immediately before durable commit. The
+    /// write lock orders this against `cancel_queued`: either cancellation
+    /// wins and this returns false, or commit wins and later DELETE observes
+    /// no cancellable parent.
+    pub fn begin_batch_commit(&self, parent_id: &str) -> bool {
+        self.batch_parents
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(parent_id)
+            .is_some_and(|parent| !parent.cancel.is_cancelled())
+    }
+
+    pub fn remove_batch_parent(&self, parent_id: &str) {
+        self.batch_parents
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(parent_id);
+    }
+
+    /// Cancel a still-queued job: remove its entry and fire the cancel
+    /// signal returned by `register*()` so the waiting request future
+    /// resolves with a cancellation error. Running jobs are not cancelable
+    /// — the GPU worker owns them and there is no safe preemption point.
+    ///
+    /// The state check and removal happen under the same write lock that
+    /// `mark_running` takes, so a job can never be both cancelled and
+    /// promoted. (A worker that already dequeued the job before the cancel
+    /// landed will observe the closed result channel and skip it.)
+    pub fn cancel_queued(&self, id: &str) -> Result<(), QueuedJobCancelError> {
+        let batch_children = {
+            let parents = self
+                .batch_parents
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            parents.get(id).map(|parent| {
+                // Cancel while retaining the read lock. `begin_batch_commit`
+                // takes the write side, so it cannot remove a not-yet-signaled
+                // authority between lookup and signal.
+                parent.cancel.cancel();
+                parent.children.clone()
+            })
+        };
+        if let Some(children) = batch_children {
+            let removed = {
+                let mut entries = self.inner.write().unwrap_or_else(|e| e.into_inner());
+                let mut removed = Vec::new();
+                entries.retain(|entry| {
+                    if children.contains(&entry.id) && entry.state == JobLifecycle::Queued {
+                        entry.cancel.notify_one();
+                        removed.push(entry.id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                removed
+            };
+            for child_id in &removed {
+                self.emit(ServerEvent::JobEnded {
+                    id: child_id.clone(),
+                });
+            }
+            self.mark_mutated();
+            return Ok(());
+        }
+        {
+            let mut entries = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = entries.iter().position(|e| e.id == id) else {
+                return Err(QueuedJobCancelError::NotFound);
+            };
+            if entries[pos].state == JobLifecycle::Running {
+                return Err(QueuedJobCancelError::AlreadyRunning);
+            }
+            let entry = entries.remove(pos);
+            entry.cancel.notify_one();
+        }
+        self.mark_mutated();
+        self.emit(ServerEvent::JobEnded { id: id.to_string() });
+        Ok(())
+    }
+
+    /// Cancel every still-queued job in one pass, backing `DELETE /api/queue`,
+    /// and close every open server-batch parent authority. Ordinary running
+    /// jobs remain untouched; running batch children drain without publication.
+    /// After dropping the entry lock this emits one `JobEnded` per removed
+    /// queued row. The return value remains that queued-row count.
+    pub fn cancel_all_queued(&self) -> usize {
+        {
+            // Hold the write side while closing every still-open parent
+            // authority. This orders bulk cancellation against
+            // `begin_batch_commit` exactly like the single-parent path:
+            // either commit already removed the authority, or cancellation
+            // becomes visible before commit can cross its fence.
+            let parents = self
+                .batch_parents
+                .write()
+                .unwrap_or_else(|error| error.into_inner());
+            for parent in parents.values() {
+                parent.cancel.cancel();
+            }
+        }
+        let cancelled_ids = {
+            let mut entries = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let mut ids = Vec::new();
+            entries.retain(|e| {
+                if e.state == JobLifecycle::Queued {
+                    e.cancel.notify_one();
+                    ids.push(e.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            ids
+        };
+        for id in &cancelled_ids {
+            self.emit(ServerEvent::JobEnded { id: id.clone() });
+        }
+        if !cancelled_ids.is_empty() {
+            self.mark_mutated();
+        }
+        cancelled_ids.len()
+    }
+
+    /// Promote a registry entry from `Queued` to `Running`. No-op if `id`
+    /// isn't present (the entry may have been removed concurrently).
+    pub fn mark_running(&self, id: &str, gpu: Option<usize>) {
+        let model = {
+            let mut entries = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            entries.iter_mut().find(|e| e.id == id).map(|e| {
+                e.state = JobLifecycle::Running;
+                e.gpu = gpu;
+                e.target_gpu = None;
+                e.model.clone()
+            })
+        };
+        if let Some(model) = model {
+            self.mark_mutated();
+            self.emit(ServerEvent::JobStarted {
+                id: id.to_string(),
+                model,
+                gpu,
+            });
+        }
+    }
+
+    /// Claim a queued row for one scheduler grant.
+    ///
+    /// The scheduler holds `AppState::scheduler_mutation_fence` across this
+    /// claim and the nonblocking worker send. Queue mutation routes take the
+    /// same fence, so once this returns, cancel/reorder/retarget observes
+    /// `Running` and cannot race the transported grant.
+    pub(crate) fn dispatch_if_queued<T>(
+        &self,
+        id: &str,
+        gpu: usize,
+        payload: T,
+        send: impl FnOnce(T) -> Result<(), T>,
+    ) -> Result<Option<usize>, DispatchAttemptError<T>> {
+        let mut entries = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+            return Err(DispatchAttemptError::Claim(
+                DispatchClaimError::NotFound,
+                payload,
+            ));
+        };
+        if entry.state != JobLifecycle::Queued {
+            return Err(DispatchAttemptError::Claim(
+                DispatchClaimError::NotQueued,
+                payload,
+            ));
+        }
+        let previous_target = entry.target_gpu;
+        if let Err(payload) = send(payload) {
+            return Err(DispatchAttemptError::Transport(payload));
+        }
+        entry.state = JobLifecycle::Running;
+        entry.gpu = Some(gpu);
+        entry.target_gpu = None;
+        let model = entry.model.clone();
+        drop(entries);
+        self.mark_mutated();
+        self.emit(ServerEvent::JobStarted {
+            id: id.to_string(),
+            model,
+            gpu: Some(gpu),
+        });
+        Ok(previous_target)
+    }
+
+    pub(crate) fn requeue_rejected_dispatch(&self, id: &str, target_gpu: Option<usize>) {
+        let restored = {
+            let mut entries = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            entries
+                .iter_mut()
+                .find(|entry| entry.id == id)
+                .is_some_and(|entry| {
+                    if entry.state != JobLifecycle::Running {
+                        return false;
+                    }
+                    entry.state = JobLifecycle::Queued;
+                    entry.gpu = None;
+                    entry.target_gpu = target_gpu;
+                    true
+                })
+        };
+        if restored {
+            self.mark_mutated();
+        }
+    }
+
+    pub fn set_target_gpu(
+        &self,
+        id: &str,
+        target_gpu: Option<usize>,
+    ) -> Result<(), TargetGpuUpdateError> {
+        {
+            let mut entries = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = entries.iter_mut().find(|e| e.id == id) else {
+                return Err(TargetGpuUpdateError::NotFound);
+            };
+            if e.state == JobLifecycle::Running {
+                return Err(TargetGpuUpdateError::AlreadyRunning);
+            }
+            e.target_gpu = target_gpu;
+        }
+        self.mark_mutated();
+        Ok(())
+    }
+
+    /// Move a still-queued job to be the `position`-th queued entry (0-based)
+    /// among the queued jobs. This order is authoritative for dispatch: the
+    /// single- and multi-GPU loops align their lookahead buffer to
+    /// [`queued_ids_in_order`](Self::queued_ids_in_order) before picking, so a
+    /// reorder changes real execution order, not just the `GET /api/queue`
+    /// snapshot.
+    ///
+    /// `position` is clamped into the queued range, so a caller can pass a
+    /// large number to mean "send to the back". Running jobs are ignored for
+    /// indexing (they've left the reorderable set) and keep their absolute
+    /// slot, so a queued job can never jump ahead of one already executing.
+    /// The relative order of the other queued jobs is preserved. Moving a job
+    /// that is already at `position` is a successful no-op.
+    pub fn reorder_queued(&self, id: &str, position: usize) -> Result<(), QueueReorderError> {
+        {
+            let mut entries = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let Some(from) = entries.iter().position(|e| e.id == id) else {
+                return Err(QueueReorderError::NotFound);
+            };
+            if entries[from].state == JobLifecycle::Running {
+                return Err(QueueReorderError::AlreadyRunning);
+            }
+            // Vec indices occupied by queued entries, in order — running entries
+            // are skipped so `position` indexes purely among movable jobs.
+            let queued_slots: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.state == JobLifecycle::Queued)
+                .map(|(i, _)| i)
+                .collect();
+            // `from` is queued (checked above), so it is present here.
+            let cur = queued_slots
+                .iter()
+                .position(|&i| i == from)
+                .expect("queued job must appear in its own queued-slot list");
+            let target = position.min(queued_slots.len() - 1);
+            if cur == target {
+                return Ok(());
+            }
+            // Pull the job out, then reinsert at the Vec index that makes it the
+            // `target`-th queued entry among the survivors.
+            let entry = entries.remove(from);
+            let remaining_slots: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.state == JobLifecycle::Queued)
+                .map(|(i, _)| i)
+                .collect();
+            let dest = remaining_slots
+                .get(target)
+                .copied()
+                .unwrap_or(entries.len());
+            entries.insert(dest, entry);
+        }
+        self.mark_mutated();
+        Ok(())
+    }
+
+    pub fn target_gpu(&self, id: &str) -> Option<Option<usize>> {
+        let entries = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        entries.iter().find(|e| e.id == id).map(|e| e.target_gpu)
+    }
+
+    pub fn entry(&self, id: &str) -> Option<JobEntry> {
+        let entries = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        entries.iter().enumerate().find_map(|(i, e)| {
+            (e.id == id).then(|| JobEntry {
+                id: e.id.clone(),
+                model: e.model.clone(),
+                state: e.state,
+                started_at_unix_ms: e.started_at_unix_ms,
+                position: i,
+                gpu: e.gpu,
+                target_gpu: e.target_gpu,
+                seed_pinned: e.seed_pinned,
+                metadata: e.metadata.clone(),
+            })
+        })
+    }
+
+    /// Drop the entry — call once on every terminal path (success, error,
+    /// client-disconnect skip, dispatch failure). Idempotent.
+    pub fn remove(&self, id: &str) {
+        let _ = self.remove_if_present(id);
+    }
+
+    /// Drop the entry and report whether this call owned terminal settlement.
+    ///
+    /// The scheduler uses this to pair queue-depth decrement with the exact
+    /// terminal path that actually removed a job after an owner disappeared.
+    pub(crate) fn remove_if_present(&self, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let removed = {
+            let mut entries = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let before = entries.len();
+            entries.retain(|e| e.id != id);
+            entries.len() != before
+        };
+        // `remove` is called on every terminal path and is deliberately
+        // idempotent — only the call that actually dropped the entry emits,
+        // so subscribers see exactly one `job_ended` per job.
+        if removed {
+            self.mark_mutated();
+            self.emit(ServerEvent::JobEnded { id: id.to_string() });
+        }
+        removed
+    }
+
+    /// The ids of currently-queued jobs, in dispatch-priority order — the same
+    /// order [`reorder_queued`](Self::reorder_queued) maintains and `GET
+    /// /api/queue` reports. Running jobs are excluded (they've left the
+    /// reorderable set).
+    ///
+    /// The dispatch loops call this each iteration to align their lookahead
+    /// buffer to the registry, which is what makes the registry the single
+    /// source of truth for order: a `PATCH /api/queue/:id {position}` reorder
+    /// changes real dispatch order, not just the snapshot.
+    pub fn queued_ids_in_order(&self) -> Vec<String> {
+        let entries = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .filter(|e| e.state == JobLifecycle::Queued)
+            .map(|e| e.id.clone())
+            .collect()
+    }
+
+    /// Monotonic signal consumed by the scheduler coordinator. Unlike a
+    /// snapshot comparison, this cannot miss two rapid mutations that happen
+    /// to restore the same visible queue shape.
+    pub fn mutation_sequence(&self) -> u64 {
+        self.mutation_sequence.load(Ordering::SeqCst)
+    }
+
+    pub fn mutation_notifier(&self) -> Arc<Notify> {
+        self.mutation_notify.clone()
+    }
+
+    fn mark_mutated(&self) {
+        self.mutation_sequence.fetch_add(1, Ordering::SeqCst);
+        self.mutation_notify.notify_one();
+    }
+
+    /// Snapshot the registry as a wire-shaped listing. Positions are assigned
+    /// in the registry's dispatch-priority order at snapshot time (insertion
+    /// order until a `reorder_queued` moves a job).
+    pub fn snapshot(&self) -> QueueListing {
+        let entries = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let out = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| JobEntry {
+                id: e.id.clone(),
+                model: e.model.clone(),
+                state: e.state,
+                started_at_unix_ms: e.started_at_unix_ms,
+                position: i,
+                gpu: e.gpu,
+                target_gpu: e.target_gpu,
+                seed_pinned: e.seed_pinned,
+                metadata: e.metadata.clone(),
+            })
+            .collect();
+        QueueListing {
+            entries: out,
+            plan: None,
+        }
+    }
+
+    /// Currently-tracked job count. Exposed for tests and metrics.
+    pub fn len(&self) -> usize {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Returns true when nothing is queued or running. Public so other
+    /// callers (metrics, integration tests) can check emptiness without
+    /// allocating a full snapshot.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_appends_in_fifo_order_with_queued_state() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.register("b", "sdxl:q8");
+        let snap = reg.snapshot();
+        assert_eq!(snap.entries.len(), 2);
+        assert_eq!(snap.entries[0].id, "a");
+        assert_eq!(snap.entries[0].position, 0);
+        assert_eq!(snap.entries[0].state, JobLifecycle::Queued);
+        assert_eq!(snap.entries[1].id, "b");
+        assert_eq!(snap.entries[1].position, 1);
+    }
+
+    #[test]
+    fn scheduler_mutation_sequence_observes_target_reorder_and_cancel() {
+        let reg = JobRegistry::new();
+        let initial = reg.mutation_sequence();
+        reg.register("a", "flux-dev:fp16");
+        reg.register("b", "sdxl:q8");
+        let after_enqueue = reg.mutation_sequence();
+        assert!(after_enqueue >= initial + 2);
+
+        reg.set_target_gpu("a", Some(1)).unwrap();
+        let after_target = reg.mutation_sequence();
+        assert!(after_target > after_enqueue);
+
+        reg.reorder_queued("b", 0).unwrap();
+        let after_reorder = reg.mutation_sequence();
+        assert!(after_reorder > after_target);
+
+        reg.cancel_queued("a").unwrap();
+        assert!(reg.mutation_sequence() > after_reorder);
+    }
+
+    #[test]
+    fn mark_running_flips_state_and_records_gpu_ordinal() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.mark_running("a", Some(1));
+        let snap = reg.snapshot();
+        assert_eq!(snap.entries[0].state, JobLifecycle::Running);
+        assert_eq!(snap.entries[0].gpu, Some(1));
+    }
+
+    #[test]
+    fn atomic_dispatch_marks_running_only_after_transport_accepts() {
+        let reg = JobRegistry::new();
+        reg.register_with_target_gpu("a", "flux-dev:fp16", Some(2));
+
+        let previous_target = reg
+            .dispatch_if_queued("a", 1, "payload", |_| Ok(()))
+            .expect("transport accepted");
+
+        assert_eq!(previous_target, Some(2));
+        let entry = reg.entry("a").unwrap();
+        assert_eq!(entry.state, JobLifecycle::Running);
+        assert_eq!(entry.gpu, Some(1));
+        assert_eq!(entry.target_gpu, None);
+    }
+
+    #[test]
+    fn failed_atomic_dispatch_preserves_queued_state_and_target() {
+        let reg = JobRegistry::new();
+        reg.register_with_target_gpu("a", "flux-dev:fp16", Some(2));
+
+        let error = reg
+            .dispatch_if_queued("a", 1, "payload", Err)
+            .expect_err("transport rejected");
+
+        assert!(matches!(error, DispatchAttemptError::Transport("payload")));
+        let entry = reg.entry("a").unwrap();
+        assert_eq!(entry.state, JobLifecycle::Queued);
+        assert_eq!(entry.gpu, None);
+        assert_eq!(entry.target_gpu, Some(2));
+    }
+
+    #[test]
+    fn queued_entries_can_carry_target_gpu_metadata() {
+        let reg = JobRegistry::new();
+        reg.register_with_target_gpu("a", "flux-dev:fp16", Some(1));
+        let snap = reg.snapshot();
+        assert_eq!(snap.entries[0].state, JobLifecycle::Queued);
+        assert_eq!(snap.entries[0].target_gpu, Some(1));
+        assert_eq!(snap.entries[0].gpu, None);
+    }
+
+    #[test]
+    fn target_gpu_updates_only_apply_to_queued_entries() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.set_target_gpu("a", Some(1)).unwrap();
+        assert_eq!(reg.target_gpu("a"), Some(Some(1)));
+
+        reg.mark_running("a", Some(1));
+        let err = reg.set_target_gpu("a", None).unwrap_err();
+        assert_eq!(err, TargetGpuUpdateError::AlreadyRunning);
+        assert_eq!(reg.target_gpu("a"), Some(None));
+    }
+
+    fn queued_order(reg: &JobRegistry) -> Vec<String> {
+        reg.snapshot().entries.into_iter().map(|e| e.id).collect()
+    }
+
+    #[test]
+    fn reorder_moves_queued_job_to_the_front() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.register("b", "sdxl:q8");
+        reg.register("c", "ltx-video:q8");
+        reg.reorder_queued("c", 0).unwrap();
+        assert_eq!(queued_order(&reg), ["c", "a", "b"]);
+        // Positions recompute from the new order.
+        let snap = reg.snapshot();
+        assert_eq!(snap.entries[0].position, 0);
+        assert_eq!(snap.entries[2].position, 2);
+    }
+
+    #[test]
+    fn reorder_moves_queued_job_to_the_back() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.register("b", "sdxl:q8");
+        reg.register("c", "ltx-video:q8");
+        reg.reorder_queued("a", 2).unwrap();
+        assert_eq!(queued_order(&reg), ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn reorder_moves_a_middle_job_up_and_preserves_the_others_order() {
+        let reg = JobRegistry::new();
+        for id in ["a", "b", "c", "d", "e"] {
+            reg.register(id, "flux-dev:fp16");
+        }
+        // Move the last job to slot 1 — everything else keeps relative order.
+        reg.reorder_queued("e", 1).unwrap();
+        assert_eq!(queued_order(&reg), ["a", "e", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn reorder_clamps_an_out_of_range_position_to_the_back() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.register("b", "sdxl:q8");
+        reg.register("c", "ltx-video:q8");
+        reg.reorder_queued("a", 999).unwrap();
+        assert_eq!(queued_order(&reg), ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn reorder_to_the_current_position_is_a_noop() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.register("b", "sdxl:q8");
+        reg.register("c", "ltx-video:q8");
+        reg.reorder_queued("b", 1).unwrap();
+        assert_eq!(queued_order(&reg), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn reorder_indexes_among_queued_only_and_keeps_running_jobs_in_place() {
+        // `a` is running: it must stay at the head and be skipped when
+        // `position` indexes the queued jobs, so a reorder can never promote a
+        // queued job ahead of the job already executing.
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.register("b", "sdxl:q8");
+        reg.register("c", "ltx-video:q8");
+        reg.mark_running("a", Some(0));
+        // Among the queued jobs [b, c], send c to slot 0.
+        reg.reorder_queued("c", 0).unwrap();
+        assert_eq!(queued_order(&reg), ["a", "c", "b"]);
+        let snap = reg.snapshot();
+        assert_eq!(snap.entries[0].state, JobLifecycle::Running);
+        assert_eq!(snap.entries[1].id, "c");
+        assert_eq!(snap.entries[1].state, JobLifecycle::Queued);
+    }
+
+    #[test]
+    fn reorder_rejects_a_running_job() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.mark_running("a", Some(0));
+        let err = reg.reorder_queued("a", 0).unwrap_err();
+        assert_eq!(err, QueueReorderError::AlreadyRunning);
+    }
+
+    #[test]
+    fn reorder_unknown_id_is_not_found() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        let err = reg.reorder_queued("ghost", 0).unwrap_err();
+        assert_eq!(err, QueueReorderError::NotFound);
+    }
+
+    #[test]
+    fn mark_running_is_a_noop_for_unknown_ids() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        // No panic, no insertion — bogus id is ignored entirely.
+        reg.mark_running("not-here", Some(0));
+        let snap = reg.snapshot();
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].state, JobLifecycle::Queued);
+    }
+
+    #[test]
+    fn remove_compacts_positions_for_the_survivors() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.register("b", "sdxl:q8");
+        reg.register("c", "ltx-video:q8");
+        reg.remove("b");
+        let snap = reg.snapshot();
+        assert_eq!(snap.entries.len(), 2);
+        assert_eq!(snap.entries[0].id, "a");
+        assert_eq!(snap.entries[0].position, 0);
+        assert_eq!(snap.entries[1].id, "c");
+        assert_eq!(snap.entries[1].position, 1);
+    }
+
+    #[test]
+    fn remove_is_idempotent_and_ignores_empty_ids() {
+        // The worker's QueueSlot drop guard removes unconditionally — if the
+        // dispatcher already removed the entry on an error path, the worker's
+        // remove must not panic. Same for jobs that bypassed the registry
+        // entirely (id == "").
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.remove("a");
+        reg.remove("a"); // second remove is a no-op
+        reg.remove("");
+        reg.remove("never-existed");
+        assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn cancel_queued_removes_the_entry() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.register("b", "sdxl:q8");
+        reg.cancel_queued("a").unwrap();
+        let snap = reg.snapshot();
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].id, "b");
+        assert_eq!(snap.entries[0].position, 0);
+    }
+
+    #[test]
+    fn cancel_queued_rejects_running_jobs_and_keeps_the_entry() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.mark_running("a", Some(0));
+        let err = reg.cancel_queued("a").unwrap_err();
+        assert_eq!(err, QueuedJobCancelError::AlreadyRunning);
+        assert_eq!(reg.len(), 1, "running entry must survive a cancel attempt");
+    }
+
+    #[test]
+    fn cancel_queued_unknown_id_is_not_found() {
+        let reg = JobRegistry::new();
+        let err = reg.cancel_queued("never-existed").unwrap_err();
+        assert_eq!(err, QueuedJobCancelError::NotFound);
+    }
+
+    #[test]
+    fn cancel_all_queued_removes_only_queued_and_returns_count() {
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        reg.register("b", "sdxl:q8");
+        reg.register("c", "ltx-video:q8");
+        // `b` is running — it must survive the bulk cancel.
+        reg.mark_running("b", Some(0));
+
+        let cancelled = reg.cancel_all_queued();
+        assert_eq!(cancelled, 2, "both queued jobs cancelled, running one kept");
+        let snap = reg.snapshot();
+        assert_eq!(snap.entries.len(), 1);
+        assert_eq!(snap.entries[0].id, "b");
+        assert_eq!(snap.entries[0].state, JobLifecycle::Running);
+    }
+
+    #[test]
+    fn cancel_all_queued_on_empty_registry_returns_zero() {
+        let reg = JobRegistry::new();
+        assert_eq!(reg.cancel_all_queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancel_all_queued_signals_every_registered_waiter() {
+        // Each queued job's cancel handle must resolve — cancel_all_queued
+        // fires notify_one() per entry, so the permit survives even when the
+        // cancel lands before the waiter awaits.
+        let reg = JobRegistry::new();
+        let cancel_a = reg.register("a", "flux-dev:fp16");
+        let cancel_b = reg.register("b", "sdxl:q8");
+        assert_eq!(reg.cancel_all_queued(), 2);
+        tokio::time::timeout(std::time::Duration::from_secs(1), cancel_a.notified())
+            .await
+            .expect("cancel signal for a must resolve");
+        tokio::time::timeout(std::time::Duration::from_secs(1), cancel_b.notified())
+            .await
+            .expect("cancel signal for b must resolve");
+    }
+
+    #[tokio::test]
+    async fn cancel_all_queued_cancels_mixed_batch_parent_authority() {
+        let reg = JobRegistry::new();
+        let parent_cancel = reg.register_batch_parent("parent");
+        let running_cancel = reg.register("parent", "flux-dev:fp16");
+        let queued_cancel = reg.register("sibling", "flux-dev:fp16");
+        assert!(reg.register_batch_child("parent", "parent"));
+        assert!(reg.register_batch_child("parent", "sibling"));
+        reg.mark_running("parent", Some(0));
+
+        assert_eq!(
+            reg.cancel_all_queued(),
+            1,
+            "the public bulk-delete count remains the number of queued rows removed"
+        );
+        assert!(
+            parent_cancel.is_cancelled(),
+            "bulk delete must close the parent authority even with a running child"
+        );
+        assert!(
+            !reg.begin_batch_commit("parent"),
+            "a cancelled parent must never cross the commit fence"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), queued_cancel.notified())
+            .await
+            .expect("the queued sibling must receive its existing cancellation signal");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                running_cancel.notified()
+            )
+            .await
+            .is_err(),
+            "running children remain owned by their worker and drain through parent cancellation"
+        );
+        let snapshot = reg.snapshot();
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0].id, "parent");
+        assert_eq!(snapshot.entries[0].state, JobLifecycle::Running);
+    }
+
+    #[test]
+    fn cancelled_parent_rejects_late_child_registration() {
+        let reg = JobRegistry::new();
+        let cancel = reg.register_batch_parent("parent");
+        cancel.cancel();
+        assert!(!reg.register_batch_child("parent", "late"));
+        assert_eq!(reg.batch_child_count("parent"), Some(0));
+    }
+
+    #[test]
+    fn completed_batch_children_are_pruned_from_parent_authority() {
+        let reg = JobRegistry::new();
+        reg.register_batch_parent("parent");
+        for index in 0..10_000 {
+            let child = format!("child-{index}");
+            assert!(reg.register_batch_child("parent", &child));
+            assert_eq!(reg.batch_child_count("parent"), Some(1));
+            reg.unregister_batch_child("parent", &child);
+        }
+        assert_eq!(reg.batch_child_count("parent"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn cancel_queued_signals_the_registered_waiter() {
+        // The handle returned by register() must resolve `notified()` even
+        // when the cancel fires before the waiter starts awaiting — Notify
+        // stores the permit from notify_one().
+        let reg = JobRegistry::new();
+        let cancel = reg.register("a", "flux-dev:fp16");
+        reg.cancel_queued("a").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), cancel.notified())
+            .await
+            .expect("cancel signal must resolve the waiter");
+    }
+
+    #[test]
+    fn snapshot_serializes_with_snake_case_state_and_omits_gpu_when_queued() {
+        // Wire contract: queued rows must NOT carry a `gpu` field at all
+        // (clients shouldn't see `"gpu": null` and infer GPU 0). The state
+        // tag is lowercase to match the rest of the SSE/JSON style.
+        let reg = JobRegistry::new();
+        reg.register("a", "flux-dev:fp16");
+        let snap = reg.snapshot();
+        let json = serde_json::to_string(&snap.entries[0]).unwrap();
+        assert!(json.contains(r#""state":"queued""#), "got: {json}");
+        assert!(
+            !json.contains("gpu"),
+            "queued row leaked a gpu field: {json}"
+        );
+
+        reg.mark_running("a", Some(0));
+        let snap2 = reg.snapshot();
+        let json2 = serde_json::to_string(&snap2.entries[0]).unwrap();
+        assert!(json2.contains(r#""state":"running""#));
+        assert!(json2.contains(r#""gpu":0"#));
+    }
+
+    #[test]
+    fn snapshot_carries_request_metadata_only_when_registered_with_it() {
+        let reg = JobRegistry::new();
+        reg.register("plain", "flux-dev:fp16");
+        let req: mold_core::GenerateRequest = serde_json::from_str(
+            r#"{"prompt":"a cat","model":"flux-dev:fp16","width":512,"height":512,"steps":4,"guidance":3.5}"#,
+        )
+        .expect("minimal request parses");
+        let meta = Box::new(mold_core::OutputMetadata::from_generate_request(
+            &req,
+            0,
+            None,
+            "test-version",
+        ));
+        reg.register_job("rich", "flux-dev:fp16", None, Some(true), Some(meta));
+
+        let snap = reg.snapshot();
+        // Wire contract: rows without settings omit the key entirely.
+        let plain_json = serde_json::to_string(&snap.entries[0]).unwrap();
+        assert!(!plain_json.contains("metadata"), "got: {plain_json}");
+        assert_eq!(snap.entries[1].seed_pinned, Some(true));
+        let rich = snap.entries[1].metadata.as_ref().expect("metadata rides");
+        assert_eq!(rich.prompt, "a cat");
+        assert_eq!(rich.width, 512);
+    }
+
+    mod event_emission {
+        use super::*;
+        use crate::events::EventBroadcaster;
+        use mold_core::ServerEvent;
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        fn wired() -> (
+            SharedJobRegistry,
+            tokio::sync::broadcast::Receiver<ServerEvent>,
+        ) {
+            let events = EventBroadcaster::new();
+            let rx = events.subscribe();
+            (JobRegistry::with_events(events), rx)
+        }
+
+        #[test]
+        fn register_emits_job_queued() {
+            let (reg, mut rx) = wired();
+            reg.register("a", "flux-dev:fp16");
+            match rx.try_recv().unwrap() {
+                ServerEvent::JobQueued { id, model } => {
+                    assert_eq!(id, "a");
+                    assert_eq!(model, "flux-dev:fp16");
+                }
+                other => panic!("expected job_queued, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn mark_running_emits_job_started_with_model_and_gpu() {
+            let (reg, mut rx) = wired();
+            reg.register("a", "flux-dev:fp16");
+            let _ = rx.try_recv(); // drain job_queued
+            reg.mark_running("a", Some(1));
+            match rx.try_recv().unwrap() {
+                ServerEvent::JobStarted { id, model, gpu } => {
+                    assert_eq!(id, "a");
+                    assert_eq!(model, "flux-dev:fp16");
+                    assert_eq!(gpu, Some(1));
+                }
+                other => panic!("expected job_started, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn mark_running_unknown_id_emits_nothing() {
+            let (reg, mut rx) = wired();
+            reg.mark_running("ghost", None);
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        }
+
+        #[test]
+        fn remove_emits_job_ended_exactly_once_across_double_call() {
+            let (reg, mut rx) = wired();
+            reg.register("a", "flux-dev:fp16");
+            let _ = rx.try_recv(); // drain job_queued
+            reg.remove("a");
+            reg.remove("a"); // idempotent second call on another terminal path
+            match rx.try_recv().unwrap() {
+                ServerEvent::JobEnded { id } => assert_eq!(id, "a"),
+                other => panic!("expected job_ended, got {other:?}"),
+            }
+            assert!(
+                matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+                "second remove must not emit a duplicate job_ended"
+            );
+        }
+
+        #[test]
+        fn cancel_queued_emits_job_ended() {
+            let (reg, mut rx) = wired();
+            reg.register("a", "flux-dev:fp16");
+            let _ = rx.try_recv(); // drain job_queued
+            reg.cancel_queued("a").unwrap();
+            match rx.try_recv().unwrap() {
+                ServerEvent::JobEnded { id } => assert_eq!(id, "a"),
+                other => panic!("expected job_ended, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn cancel_all_queued_emits_exactly_one_job_ended_per_cancelled_job() {
+            let (reg, mut rx) = wired();
+            reg.register("a", "flux-dev:fp16");
+            reg.register("b", "sdxl:q8");
+            reg.register("c", "ltx-video:q8");
+            reg.mark_running("c", Some(0));
+            // Drain the three job_queued + one job_started emissions.
+            while rx.try_recv().is_ok() {}
+
+            assert_eq!(reg.cancel_all_queued(), 2);
+            let mut ended = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    ServerEvent::JobEnded { id } => ended.push(id),
+                    other => panic!("expected only job_ended, got {other:?}"),
+                }
+            }
+            ended.sort();
+            assert_eq!(ended, vec!["a".to_string(), "b".to_string()]);
+        }
+    }
+}

@@ -1,0 +1,108 @@
+[package]
+name = "mold-desktop"
+version = "0.20.2"
+description = "Mold — native desktop app for local AI image/video generation"
+authors = [
+    "James Brink <brink.james@gmail.com>",
+    "Jeffrey Dilley <jeff.dilley@gmail.com>",
+]
+license = "MIT"
+repository = "https://github.com/utensils/mold"
+edition = "2021"
+rust-version = "1.85"
+
+# This crate is deliberately its own cargo root (see the root Cargo.toml
+# [workspace] exclude): the Tauri dependency tree must not enter the CUDA
+# workspace, its lockfile, or the `--workspace` CI gates. The empty table
+# below makes that standalone-root status explicit so cargo never walks up
+# to the outer workspace (git worktrees under .claude/worktrees otherwise
+# escape the path-based exclude).
+[workspace]
+
+[lib]
+name = "mold_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# `devtools` keeps the inspector available in release builds, entered via
+# View → Developer Tools. The webview context menu is suppressed on all app
+# chrome (App.vue); text-editing fields keep their native menu, which with
+# developer extras on may itself list Inspect Element — acceptable, since
+# devtools are sanctioned anyway.
+tauri = { version = "2", features = ["devtools"] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-process = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-window-state = "2"
+tauri-plugin-updater = "2.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+percent-encoding = "2"
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+tracing = "0.1"
+# Local interface enumeration so discovered servers can be flagged "This Mac".
+if-addrs = "0.15"
+hostname = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "json",
+  "rustls-tls",
+  "blocking",
+  "stream",
+] }
+futures-util = "0.3"
+libc = "0.2"
+time = { version = "0.3", features = ["formatting"] }
+flate2 = "1"
+plist = "1"
+tar = "0.4"
+tempfile = "3"
+filetime = "0.2"
+sha2 = "0.10"
+mold-core = { path = "../../crates/mold-core", package = "mold-ai-core", version = "0.20.2" }
+mold-db = { path = "../../crates/mold-db", package = "mold-ai-db", version = "0.20.2" }
+mold-server = { path = "../../crates/mold-server", package = "mold-ai-server", version = "0.20.2", features = [
+  "expand",
+  "mp4",
+  "mdns",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Use Apple's native DNS-SD stack for desktop discovery. Raw multicast sockets
+# can miss services that mDNSResponder already has in its shared cache.
+mdns-sd-discovery = "0.2.0"
+# Use Apple's current notification framework so release alerts inherit the
+# signed Mold bundle identity and CFBundleIconFile on modern macOS.
+block2 = "0.6"
+objc2-user-notifications = "0.3"
+# Give debug builds an unmistakable native menu and Dock identity.
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSBundle", "NSProcessInfo", "NSString"] }
+# macOS 26 can make standard overlay-titlebar controls fully transparent when
+# their window resigns key. Keep the native buttons and repair only that state.
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSButton", "NSColor", "NSView", "NSWindow", "objc2-core-graphics", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "objc2-core-foundation", "objc2-core-graphics"] }
+
+[features]
+default = []
+# CPU-only by default so CI runs without a GPU; desktop-dev/desktop-build
+# turn on the native GPU backend for real generation.
+cuda = ["mold-server/cuda", "nvml"]
+nvml = ["mold-server/nvml"]
+metal = ["mold-server/metal"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = true
+
+[dev-dependencies]

@@ -1,0 +1,34 @@
+# Build artifacts
+target/
+result
+
+# Nix / direnv
+.direnv/
+.cache/
+result
+
+# Generated images (keep web/public/* so the SPA's logo/favicon survive
+# the build context)
+*.png
+*.jpeg
+*.jpg
+!web/public/**
+!web/src/**
+
+# IDE / editor
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Git
+.git/
+
+# Claude Code
+.claude/
+
+# Reference repos
+tmp/
+
+# Docs images (not needed in build)
+docs/

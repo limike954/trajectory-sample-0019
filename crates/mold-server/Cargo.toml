@@ -1,0 +1,94 @@
+[package]
+name = "mold-ai-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "HTTP inference server for mold"
+# build.rs stages the web SPA bundle into a directory that `rust-embed` picks
+# up at compile time, so the final `mold` binary serves the gallery UI with no
+# filesystem dependency. See `MOLD_WEB_DIST` / `MOLD_EMBED_WEB_DIR` in build.rs.
+build = "build.rs"
+
+[lib]
+name = "mold_server"
+
+[[bin]]
+name = "mold-server"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["mold-inference/cuda", "nvml"]
+metal = ["mold-inference/metal"]
+expand = ["mold-inference/expand"]
+mp4 = ["mold-inference/mp4"]
+metrics = ["dep:metrics", "dep:metrics-exporter-prometheus"]
+mdns = ["dep:mdns-sd"]
+nvml = ["dep:nvml-wrapper"]
+# Exposes test helpers (TestApp, etc.) for integration tests.
+test-support = []
+
+
+[dependencies]
+mold-core = { path = "../mold-core", package = "mold-ai-core", version = "0.20.2" }
+mold-catalog = { path = "../mold-catalog", package = "mold-ai-catalog", version = "0.20.2" }
+mold-db = { path = "../mold-db", package = "mold-ai-db", version = "0.20.2" }
+mold-inference = { path = "../mold-inference", package = "mold-ai-inference", version = "0.20.2" }
+mold-scheduler = { path = "../mold-scheduler", package = "mold-ai-scheduler", version = "0.20.2" }
+anyhow = "1"
+libc = "0.2"
+axum = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
+tracing-appender = "0.2"
+base64 = "0.22"
+futures-core = "0.3"
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+async-trait = "0.1"
+thiserror = "1"
+dirs = "5"
+futures = "0.3"
+utoipa = { version = "5", features = ["preserve_order"] }
+sha2 = "0.10"
+hmac = "0.12"
+getrandom = "0.3"
+walkdir = "2"
+image = "0.25"
+governor = { version = "0.8", features = ["std"] }
+uuid = { version = "1", features = ["v4"] }
+subtle = "2"
+hostname = "0.4"
+metrics = { version = "0.24", optional = true }
+metrics-exporter-prometheus = { version = "0.16", optional = true, default-features = false }
+mdns-sd = { version = "0.20", optional = true }
+rust-embed = { version = "8", features = ["mime-guess", "interpolate-folder-path"] }
+mime_guess = "2"
+nvml-wrapper = { version = "0.10", optional = true }
+sysinfo = "0.34"
+fs2 = "0.4"
+async-stream = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+filetime = "0.2"
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+# Chain route tests build a synthetic motion-tail Tensor via the same
+# candle APIs the inference crate uses — keep this in lockstep with
+# mold-inference's pinned candle-core-mold version.
+candle-core = { package = "candle-core-mold", version = "0.9.10" }
+# Live-search integration tests stub Civitai with a wiremock server.
+wiremock = "0.6"

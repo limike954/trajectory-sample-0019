@@ -1,0 +1,459 @@
+use crate::manifest::{known_manifests, model_base_name, variant_quality_rank, visible_manifests};
+use crate::{Config, ModelDefaults, ModelInfo, ModelInfoExtended};
+
+/// Build the user-facing model catalog from the manifest registry plus local config.
+/// Hidden manifests are excluded from the catalog (CLI list, TUI model selector).
+pub fn build_model_catalog(
+    config: &Config,
+    loaded_model: Option<&str>,
+    engine_is_loaded: bool,
+) -> Vec<ModelInfoExtended> {
+    let mut models = Vec::with_capacity(known_manifests().len() + config.models.len());
+
+    for manifest in visible_manifests() {
+        let model_cfg = config.resolved_model_config(&manifest.name);
+        let downloaded = config.manifest_model_is_downloaded(&manifest.name);
+        let (_, remaining_download_bytes) = crate::manifest::compute_download_size(manifest);
+        let disk_usage_bytes = downloaded.then(|| {
+            let (bytes, _gb) = model_cfg.disk_usage();
+            bytes
+        });
+
+        models.push(ModelInfoExtended {
+            downloaded,
+            defaults: ModelDefaults {
+                default_steps: model_cfg.effective_steps(config),
+                default_guidance: model_cfg.effective_guidance(),
+                default_width: model_cfg.effective_width(config),
+                default_height: model_cfg.effective_height(config),
+                default_frames: model_cfg.effective_frames(),
+                default_fps: model_cfg.effective_fps(),
+                max_frames: crate::validation::max_frames_for_family(&manifest.family),
+                frame_step: crate::validation::frame_step_for_family(&manifest.family),
+                description: model_cfg
+                    .description
+                    .unwrap_or_else(|| manifest.name.clone()),
+            },
+            info: ModelInfo {
+                name: manifest.name.clone(),
+                family: manifest.family.clone(),
+                size_gb: manifest.model_size_gb(),
+                is_loaded: loaded_model
+                    .is_some_and(|name| engine_is_loaded && name == manifest.name),
+                last_used: None,
+                // Sharded checkpoints (e.g. qwen-image:bf16) carry their
+                // weights as TransformerShard files — without the fallback
+                // they'd report no repo and lose their source mark and
+                // model-page link in clients.
+                hf_repo: manifest
+                    .files
+                    .iter()
+                    .find(|f| f.component == crate::manifest::ModelComponent::Transformer)
+                    .or_else(|| {
+                        manifest.files.iter().find(|f| {
+                            f.component == crate::manifest::ModelComponent::TransformerShard
+                        })
+                    })
+                    .map(|f| f.hf_repo.clone())
+                    .unwrap_or_default(),
+            },
+            disk_usage_bytes,
+            remaining_download_bytes: Some(remaining_download_bytes),
+            display_name: None,
+            kind: None,
+            modality: None,
+            nsfw: None,
+            supports_audio: None,
+        });
+    }
+
+    let mut config_only: Vec<_> = config
+        .models
+        .iter()
+        .filter(|(name, _)| crate::manifest::find_manifest(name).is_none())
+        .collect();
+    config_only.sort_by_key(|(name, _)| *name);
+
+    for (name, model_cfg) in config_only {
+        let (disk_usage_bytes, size_gb_f64) = model_cfg.disk_usage();
+        let size_gb = size_gb_f64 as f32;
+        let family = model_cfg
+            .family
+            .clone()
+            .unwrap_or_else(|| "flux".to_string());
+
+        models.push(ModelInfoExtended {
+            downloaded: true,
+            defaults: ModelDefaults {
+                default_steps: model_cfg.effective_steps(config),
+                default_guidance: model_cfg.effective_guidance(),
+                default_width: model_cfg.effective_width(config),
+                default_height: model_cfg.effective_height(config),
+                default_frames: model_cfg.effective_frames(),
+                default_fps: model_cfg.effective_fps(),
+                max_frames: crate::validation::max_frames_for_family(&family),
+                frame_step: crate::validation::frame_step_for_family(&family),
+                description: model_cfg
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| name.clone()),
+            },
+            info: ModelInfo {
+                name: name.clone(),
+                family,
+                size_gb,
+                is_loaded: loaded_model.is_some_and(|loaded| engine_is_loaded && loaded == name),
+                last_used: None,
+                hf_repo: String::new(),
+            },
+            disk_usage_bytes: Some(disk_usage_bytes),
+            remaining_download_bytes: None,
+            display_name: None,
+            kind: None,
+            modality: None,
+            nsfw: None,
+            supports_audio: None,
+        });
+    }
+
+    // Sort variants within each model family by quality (bf16 > fp16 > fp8 > q8 > q6 > q5 > q4 > q3).
+    // Preserve the manifest-defined order for different base model names.
+    sort_models_by_variant_quality(&mut models);
+
+    models
+}
+
+/// Sort models so variants of the same base name are grouped together,
+/// ordered by quality rank (best first). Different base names keep their
+/// original relative order (stable sort).
+fn sort_models_by_variant_quality(models: &mut [ModelInfoExtended]) {
+    // Assign each base name a sequence number based on its first appearance.
+    let mut base_order: Vec<String> = Vec::new();
+    for m in models.iter() {
+        let base = model_base_name(&m.name).to_string();
+        if !base_order.contains(&base) {
+            base_order.push(base);
+        }
+    }
+
+    models.sort_by(|a, b| {
+        let base_a = model_base_name(&a.name);
+        let base_b = model_base_name(&b.name);
+        let ord_a = base_order
+            .iter()
+            .position(|s| s == base_a)
+            .unwrap_or(usize::MAX);
+        let ord_b = base_order
+            .iter()
+            .position(|s| s == base_b)
+            .unwrap_or(usize::MAX);
+
+        ord_a
+            .cmp(&ord_b)
+            .then_with(|| variant_quality_rank(&a.name).cmp(&variant_quality_rank(&b.name)))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{find_manifest, storage_path};
+    use crate::test_support::ENV_LOCK;
+    use crate::ModelConfig;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn test_models_dir(name: &str) -> PathBuf {
+        let unique = format!(
+            "mold-catalog-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::env::temp_dir().join(unique)
+    }
+
+    fn populate_manifest_files(root: &std::path::Path, model: &str) {
+        let manifest = find_manifest(model).unwrap();
+        for file in &manifest.files {
+            let path = root.join(storage_path(manifest, file));
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, b"test").unwrap();
+            // Stamp a `.sha256-verified` marker so post-B3 acceptance
+            // logic recognises the fixture as installed (4-byte stub
+            // would otherwise fail the size-match fallback).
+            crate::download::write_sha256_marker(&path, "deadbeef").unwrap();
+        }
+    }
+
+    /// Video models must advertise their manifest frame defaults and the
+    /// family frame constraints so clients stop hardcoding 25 frames; image
+    /// models must omit all four fields.
+    #[test]
+    fn build_model_catalog_emits_video_frame_defaults() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let config = Config::default();
+        let catalog = build_model_catalog(&config, None, false);
+
+        let ltx2 = catalog
+            .iter()
+            .find(|model| model.family == "ltx2")
+            .expect("an ltx2 manifest model should exist");
+        assert_eq!(ltx2.defaults.default_frames, Some(97));
+        assert_eq!(ltx2.defaults.default_fps, Some(24));
+        assert_eq!(
+            ltx2.defaults.max_frames,
+            Some(153),
+            "no-temporal-upscale RoPE ceiling",
+        );
+        assert_eq!(ltx2.defaults.frame_step, Some(8));
+
+        let ltx_video = catalog
+            .iter()
+            .find(|model| model.family == "ltx-video")
+            .expect("an ltx-video manifest model should exist");
+        assert_eq!(ltx_video.defaults.default_frames, Some(25));
+        assert_eq!(ltx_video.defaults.default_fps, Some(30));
+        assert_eq!(ltx_video.defaults.max_frames, Some(257));
+        assert_eq!(ltx_video.defaults.frame_step, Some(8));
+
+        let flux = catalog
+            .iter()
+            .find(|model| model.family == "flux")
+            .expect("a flux manifest model should exist");
+        assert_eq!(flux.defaults.default_frames, None);
+        assert_eq!(flux.defaults.default_fps, None);
+        assert_eq!(flux.defaults.max_frames, None);
+        assert_eq!(flux.defaults.frame_step, None);
+    }
+
+    #[test]
+    fn build_model_catalog_marks_downloaded_manifest_models() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let models_dir = test_models_dir("downloaded");
+        populate_manifest_files(&models_dir, "flux-schnell:q8");
+        std::env::set_var("MOLD_MODELS_DIR", &models_dir);
+
+        let config = Config {
+            ..Config::default()
+        };
+
+        let entry = build_model_catalog(&config, Some("flux-schnell:q8"), true)
+            .into_iter()
+            .find(|model| model.name == "flux-schnell:q8")
+            .expect("manifest model should exist");
+
+        assert!(entry.downloaded);
+        assert!(entry.is_loaded);
+        assert_eq!(entry.defaults.default_steps, 4);
+
+        std::env::remove_var("MOLD_MODELS_DIR");
+        let _ = std::fs::remove_dir_all(models_dir);
+    }
+
+    #[test]
+    fn sharded_checkpoints_report_their_transformer_shard_repo() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // qwen-image:bf16 has no single Transformer file — its weights are
+        // TransformerShard entries. The repo must come from the shards, not
+        // fall back to empty (which strips the source mark in clients).
+        let entry = build_model_catalog(&Config::default(), None, false)
+            .into_iter()
+            .find(|model| model.name == "qwen-image:bf16")
+            .expect("manifest model should exist");
+        assert_eq!(entry.info.hf_repo, "Qwen/Qwen-Image");
+    }
+
+    #[test]
+    fn build_model_catalog_keeps_config_only_models() {
+        let mut models = HashMap::new();
+        models.insert(
+            "custom-model".to_string(),
+            ModelConfig {
+                family: Some("custom".to_string()),
+                description: Some("Custom".to_string()),
+                default_steps: Some(12),
+                ..ModelConfig::default()
+            },
+        );
+        let config = Config {
+            models,
+            ..Config::default()
+        };
+
+        let entry = build_model_catalog(&config, None, false)
+            .into_iter()
+            .find(|model| model.name == "custom-model")
+            .expect("config-only model should exist");
+
+        assert!(entry.downloaded);
+        assert_eq!(entry.family, "custom");
+        assert_eq!(entry.defaults.default_steps, 12);
+    }
+
+    #[test]
+    fn build_model_catalog_marks_manifest_models_available_when_override_dir_is_empty() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let models_dir = test_models_dir("empty");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        std::env::set_var("MOLD_MODELS_DIR", &models_dir);
+
+        let entry = build_model_catalog(&Config::default(), None, false)
+            .into_iter()
+            .find(|model| model.name == "flux-schnell:q8")
+            .expect("manifest model should exist");
+
+        assert!(!entry.downloaded);
+        assert!(entry.remaining_download_bytes.is_some());
+
+        std::env::remove_var("MOLD_MODELS_DIR");
+        let _ = std::fs::remove_dir_all(models_dir);
+    }
+
+    #[test]
+    fn sort_models_by_variant_quality_groups_and_orders() {
+        use super::sort_models_by_variant_quality;
+
+        fn stub(name: &str) -> ModelInfoExtended {
+            ModelInfoExtended {
+                info: ModelInfo {
+                    name: name.to_string(),
+                    family: "flux".to_string(),
+                    size_gb: 0.0,
+                    is_loaded: false,
+                    last_used: None,
+                    hf_repo: String::new(),
+                },
+                defaults: ModelDefaults {
+                    default_steps: 4,
+                    default_guidance: 0.0,
+                    default_width: 1024,
+                    default_height: 1024,
+                    description: String::new(),
+                    ..Default::default()
+                },
+                downloaded: false,
+                disk_usage_bytes: None,
+                remaining_download_bytes: None,
+                display_name: None,
+                kind: None,
+                modality: None,
+                nsfw: None,
+                supports_audio: None,
+            }
+        }
+
+        let mut models = vec![
+            stub("flux-schnell:q4"),
+            stub("flux-dev:q4"),
+            stub("flux-schnell:bf16"),
+            stub("flux-dev:bf16"),
+            stub("flux-schnell:q8"),
+            stub("flux-dev:q8"),
+        ];
+
+        sort_models_by_variant_quality(&mut models);
+
+        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        // flux-schnell appeared first, so all its variants come first (bf16 > q8 > q4)
+        // then flux-dev variants (bf16 > q8 > q4)
+        assert_eq!(
+            names,
+            vec![
+                "flux-schnell:bf16",
+                "flux-schnell:q8",
+                "flux-schnell:q4",
+                "flux-dev:bf16",
+                "flux-dev:q8",
+                "flux-dev:q4",
+            ]
+        );
+    }
+
+    #[test]
+    fn catalog_contains_upscaler_models() {
+        // The full catalog should still include upscaler models (for mold list / Models tab).
+        let catalog = build_model_catalog(&Config::default(), None, false);
+        assert!(
+            catalog.iter().any(|m| m.is_upscaler()),
+            "catalog should include upscaler models"
+        );
+    }
+
+    #[test]
+    fn generation_model_filter_excludes_upscalers() {
+        // When filtering for generation models, upscalers must not appear.
+        let catalog = build_model_catalog(&Config::default(), None, false);
+        let generation: Vec<_> = catalog.iter().filter(|m| m.is_generation_model()).collect();
+
+        assert!(
+            !generation.is_empty(),
+            "there should be generation models in the catalog"
+        );
+        for m in &generation {
+            assert!(
+                !m.is_upscaler(),
+                "generation model filter should exclude upscaler '{}'",
+                m.name
+            );
+            assert!(
+                !m.is_utility(),
+                "generation model filter should exclude utility model '{}'",
+                m.name
+            );
+            assert!(
+                !m.is_auxiliary(),
+                "generation model filter should exclude auxiliary model '{}'",
+                m.name
+            );
+        }
+    }
+
+    #[test]
+    fn generation_model_filter_excludes_utility_models() {
+        let catalog = build_model_catalog(&Config::default(), None, false);
+        let utility_in_generation: Vec<_> = catalog
+            .iter()
+            .filter(|m| m.is_generation_model() && m.is_utility())
+            .collect();
+        assert!(
+            utility_in_generation.is_empty(),
+            "no utility models should pass is_generation_model(): {:?}",
+            utility_in_generation
+                .iter()
+                .map(|m| &m.name)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn upscaler_config_only_model_excluded_from_generation() {
+        // A config-only model with upscaler family should not be a generation model.
+        let mut models = HashMap::new();
+        models.insert(
+            "my-custom-upscaler".to_string(),
+            ModelConfig {
+                family: Some("upscaler".to_string()),
+                description: Some("Custom upscaler".to_string()),
+                ..ModelConfig::default()
+            },
+        );
+        let config = Config {
+            models,
+            ..Config::default()
+        };
+
+        let catalog = build_model_catalog(&config, None, false);
+        let entry = catalog
+            .iter()
+            .find(|m| m.name == "my-custom-upscaler")
+            .expect("config-only upscaler should be in catalog");
+
+        assert!(entry.is_upscaler());
+        assert!(!entry.is_generation_model());
+    }
+}

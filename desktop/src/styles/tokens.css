@@ -1,0 +1,77 @@
+/*
+ * Safelight — mold desktop design tokens.
+ *
+ * The palette itself now lives in the shared Mold Studio design system
+ * (ui/tokens.css) so every surface — desktop, iOS, web, mobile web — draws
+ * from one source. This file only maps those shared CSS variables onto the
+ * Tailwind utility layer the desktop app already uses, and defines the few
+ * legacy aliases the shared system doesn't carry.
+ *
+ * The app is a digital darkroom: Halide (cold) = queued/latent, Safelight
+ * (warm) = running/active/primary, Rebate (paper) = done/text, Stop = failed.
+ * Chrome inverts in light mode ("lights on"); media surfaces never invert.
+ */
+@import "tailwindcss";
+@import "../../../ui/tokens.css";
+
+@theme {
+  /* Color — every hue resolves through the shared palette variables, so a
+     theme-family / appearance switch re-tints the whole utility layer. */
+  --color-desk: var(--desk);
+  --color-bath: var(--bath);
+  --color-bench: var(--bench);
+  --color-surface: var(--surface);
+  --color-rebate: var(--rebate);
+  --color-halide: var(--halide);
+  --color-safelight: var(--safelight);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-stop: var(--stop);
+  --color-ink: var(--rebate);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-edge: var(--edge);
+  --color-ce: var(--ce);
+  /* Alias kept so existing `*-control-edge` utilities keep resolving. */
+  --color-control-edge: var(--ce);
+  --color-sel-bg: var(--sel-bg);
+  --color-sel-ink: var(--sel-ink);
+  --color-card-hi: var(--card-hi);
+  --color-on-accent: var(--on-accent);
+  --color-on-media: var(--on-media);
+  /* Media surfaces never invert. */
+  --color-print-surface: var(--print);
+  /* Empty work areas follow the active chrome theme. */
+  --color-empty-surface: var(--empty-surface);
+
+  /* Type */
+  --font-display: "Bricolage Grotesque", system-ui, sans-serif;
+  --font-body: "Schibsted Grotesk", system-ui, sans-serif;
+  --font-utility: "Martian Mono", ui-monospace, monospace;
+
+  /* Type scale (the only sizes): display 34/22/18, body 15/13/11, utility 12/10.5 */
+  --text-display-lg: 2.125rem;
+  --text-display: 1.375rem;
+  --text-display-sm: 1.125rem;
+  --text-body-lg: 0.9375rem;
+  --text-body: 0.8125rem;
+  --text-caption: 0.6875rem;
+  --text-data: 0.75rem;
+  --text-edge-code: 0.65625rem;
+
+  /* Radius: chrome 6 / controls 4 / media 2. Prints have near-square corners. */
+  --radius-chrome: 6px;
+  --radius-control: 4px;
+  --radius-media: 2px;
+
+  /* Elevation (flat-first) */
+  --shadow-raised: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+/* Legacy aliases the shared palette (ui/tokens.css) doesn't define. Kept in
+   :root — NOT @theme — because they only feed other CSS variables, never a
+   Tailwind utility of their own. */
+:root {
+  --control-edge: var(--ce);
+  --empty-surface: var(--bath);
+}

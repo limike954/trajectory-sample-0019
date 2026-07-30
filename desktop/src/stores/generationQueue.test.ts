@@ -1,0 +1,550 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createPinia, setActivePinia } from "pinia";
+import { flushPromises } from "@vue/test-utils";
+
+// Streams stay open until the test resolves them — models jobs sitting in
+// the server queue while more are submitted.
+const openStreams: Array<{
+  onEvent: (event: string, data: string) => void;
+  signal: AbortSignal;
+  onClose: ((error: Error | null) => void) | undefined;
+  resolve: () => void;
+}> = [];
+
+vi.mock("../lib/api/sse", () => ({
+  sseStream: vi.fn(
+    (
+      _path: string,
+      opts: {
+        onEvent: (event: string, data: string) => void;
+        signal: AbortSignal;
+        onClose?: (error: Error | null) => void;
+      },
+    ) =>
+      new Promise<void>((resolve) => {
+        openStreams.push({
+          onEvent: opts.onEvent,
+          signal: opts.signal,
+          onClose: opts.onClose,
+          resolve,
+        });
+      }),
+  ),
+}));
+vi.mock("../lib/api/client", () => ({
+  apiFetch: vi.fn(() => Promise.resolve(new Response(null, { status: 204 }))),
+  apiFetchTo: vi.fn(() => Promise.resolve(new Response(null, { status: 204 }))),
+  currentTarget: () => ({ baseUrl: "http://primary:7680", apiKey: null }),
+  ApiError: class ApiError extends Error {
+    constructor(
+      message: string,
+      public readonly status: number,
+    ) {
+      super(message);
+    }
+  },
+}));
+vi.mock("../lib/notify", () => ({
+  notifyGenerated: vi.fn(),
+  notifyGenerationFailed: vi.fn(),
+}));
+
+import { useGenerationStore } from "./generation";
+
+const req = {
+  prompt: "a lighthouse",
+  model: "flux2-klein:q4",
+  width: 1024,
+  height: 1024,
+  steps: 4,
+};
+
+describe("generation queueing", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    openStreams.length = 0;
+    vi.clearAllMocks();
+  });
+
+  afterEach(async () => {
+    useGenerationStore().resetJobs();
+    // A prune test can intentionally remove a job whose mocked SSE promise is
+    // still held open, so it is no longer reachable through resetJobs(). Drain
+    // every transport to release the module-level per-host stream permits.
+    for (const stream of openStreams) stream.resolve();
+    await flushPromises();
+  });
+
+  it("submitting while a job runs queues a second concurrent job", async () => {
+    const store = useGenerationStore();
+    store.submitBatch({ ...req }, 1);
+    await flushPromises();
+    // First job starts denoising…
+    openStreams[0]!.onEvent(
+      "progress",
+      JSON.stringify({ type: "denoise_step", step: 1, total: 4 }),
+    );
+    // …and a second submission with a DIFFERENT model queues behind it.
+    store.submitBatch({ ...req, model: "z-image:q8" }, 1);
+    await flushPromises();
+    openStreams[1]!.onEvent("progress", JSON.stringify({ type: "queued", position: 1, id: "b" }));
+
+    expect(store.jobs).toHaveLength(2);
+    expect(store.pending).toHaveLength(2);
+    // Each job snapshots its own request.
+    expect(store.jobs[0]!.model).toBe("flux2-klein:q4");
+    expect(store.jobs[1]!.model).toBe("z-image:q8");
+    // The canvas tracks the developing job, not the queued one.
+    expect(store.active!.clientId).toBe(store.jobs[0]!.clientId);
+    expect(store.jobs[1]!.queuePosition).toBe(1);
+  });
+
+  it("keeps an explicitly selected older job on the canvas", () => {
+    const store = useGenerationStore();
+    const older = store.startJob({ ...req, prompt: "older prompt" });
+    const newer = store.startJob({ ...req, prompt: "newer prompt" });
+    expect(store.active?.clientId).toBe(newer.clientId);
+
+    store.select(older.clientId);
+    expect(store.active?.clientId).toBe(older.clientId);
+    expect(store.active?.request?.prompt).toBe("older prompt");
+
+    store.select(null);
+    expect(store.active?.clientId).toBe(newer.clientId);
+  });
+
+  it("returns the canvas to automatic active work when a new batch is submitted", async () => {
+    const store = useGenerationStore();
+    const inspected = store.startJob({ ...req, prompt: "inspected" });
+    store.select(inspected.clientId);
+    const { jobs } = store.submitBatch({ ...req, prompt: "new work" }, 1);
+    await flushPromises();
+
+    expect(store.selectedClientId).toBeNull();
+    expect(store.active?.clientId).toBe(jobs[0]!.clientId);
+  });
+
+  it("creates every batch sibling but holds at most two streams open", async () => {
+    const store = useGenerationStore();
+    const { jobs } = store.submitBatch({ ...req, seed: 100 }, 3);
+    await flushPromises();
+    expect(jobs).toHaveLength(3);
+    // All three jobs exist immediately, but the connection cap keeps only two
+    // SSE streams open at once so the browser's per-host budget isn't drained.
+    expect(openStreams).toHaveLength(2);
+    expect(jobs.map((j) => j.batchId)).toEqual([
+      jobs[0]!.batchId,
+      jobs[0]!.batchId,
+      jobs[0]!.batchId,
+    ]);
+    // The active job's siblings drive the batch dots.
+    expect(store.siblings).toHaveLength(3);
+  });
+
+  it("cancel marks the job cancelled and asks the server to drop it", async () => {
+    const store = useGenerationStore();
+    store.submitBatch({ ...req }, 1);
+    await flushPromises();
+    openStreams[0]!.onEvent(
+      "progress",
+      JSON.stringify({ type: "queued", position: 1, id: "job-1" }),
+    );
+    await store.cancel(store.jobs[0]!.clientId);
+    const { apiFetchTo } = await import("../lib/api/client");
+    expect(vi.mocked(apiFetchTo)).toHaveBeenCalledWith(
+      { baseUrl: "http://primary:7680", apiKey: null },
+      "/api/queue/job-1",
+      { method: "DELETE" },
+    );
+    expect(store.jobs[0]!.status).toBe("error");
+    expect(store.jobs[0]!.error).toBe("Cancelled");
+  });
+
+  it("keeps a server cancellation frame classified as cancellation during DELETE", async () => {
+    const store = useGenerationStore();
+    const { settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+    openStreams[0]!.onEvent(
+      "progress",
+      JSON.stringify({ type: "queued", position: 1, id: "job-race" }),
+    );
+    const { apiFetchTo } = await import("../lib/api/client");
+    vi.mocked(apiFetchTo).mockImplementationOnce(async () => {
+      openStreams[0]!.onEvent("error", JSON.stringify({ message: "cancelled" }));
+      return new Response(null, { status: 204 });
+    });
+
+    await store.cancel(store.jobs[0]!.clientId);
+    openStreams[0]!.resolve();
+    await settled;
+
+    expect(store.jobs[0]).toMatchObject({ status: "error", error: "Cancelled" });
+    const { notifyGenerationFailed } = await import("../lib/notify");
+    expect(vi.mocked(notifyGenerationFailed)).not.toHaveBeenCalled();
+  });
+
+  it("ignores buffered progress and completion frames after local cancellation", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+    openStreams[0]!.onEvent(
+      "progress",
+      JSON.stringify({ type: "queued", position: 1, id: "job-buffered" }),
+    );
+
+    await store.cancel(jobs[0]!.clientId);
+    expect(openStreams[0]!.signal.aborted).toBe(true);
+    openStreams[0]!.onEvent(
+      "progress",
+      JSON.stringify({ type: "denoise_step", step: 4, total: 4 }),
+    );
+    openStreams[0]!.onEvent(
+      "complete",
+      JSON.stringify({
+        image: "aGVsbG8=",
+        format: "png",
+        width: 1024,
+        height: 1024,
+        seed_used: 5,
+        generation_time_ms: 100,
+        model: req.model,
+      }),
+    );
+    openStreams[0]!.resolve();
+    await settled;
+
+    expect(jobs[0]).toMatchObject({ status: "error", error: "Cancelled", result: null });
+    expect(jobs[0]!.resultUrl).toBeNull();
+  });
+
+  it("ignores buffered completion frames after the store resets", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+
+    store.resetJobs();
+    expect(openStreams[0]!.signal.aborted).toBe(true);
+    openStreams[0]!.onEvent(
+      "complete",
+      JSON.stringify({
+        image: "aGVsbG8=",
+        format: "png",
+        width: 1024,
+        height: 1024,
+        seed_used: 6,
+        generation_time_ms: 100,
+        model: req.model,
+      }),
+    );
+    openStreams[0]!.resolve();
+    await settled;
+
+    expect(jobs[0]).toMatchObject({ status: "error", error: "Cancelled", result: null });
+    expect(store.jobs).toHaveLength(0);
+  });
+
+  it("preserves a valid completion when DELETE subsequently fails", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+    openStreams[0]!.onEvent(
+      "progress",
+      JSON.stringify({ type: "queued", position: 1, id: "job-complete-race" }),
+    );
+    const { apiFetchTo } = await import("../lib/api/client");
+    vi.mocked(apiFetchTo).mockImplementationOnce(async () => {
+      openStreams[0]!.onEvent(
+        "complete",
+        JSON.stringify({
+          image: "aGVsbG8=",
+          format: "png",
+          width: 1024,
+          height: 1024,
+          seed_used: 12,
+          generation_time_ms: 100,
+          model: req.model,
+        }),
+      );
+      openStreams[0]!.resolve();
+      throw new Error("DELETE connection reset");
+    });
+
+    await expect(store.cancel(jobs[0]!.clientId)).resolves.toBeUndefined();
+    await settled;
+    expect(jobs[0]).toMatchObject({ status: "complete", error: null, result: { seed_used: 12 } });
+  });
+
+  it("releases the local stream when remote cancellation cannot be confirmed", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+    openStreams[0]!.onEvent(
+      "progress",
+      JSON.stringify({ type: "queued", position: 1, id: "job-offline" }),
+    );
+    const { apiFetchTo } = await import("../lib/api/client");
+    vi.mocked(apiFetchTo).mockRejectedValueOnce(new Error("host went offline"));
+
+    await expect(store.cancel(jobs[0]!.clientId)).rejects.toThrow("host went offline");
+    expect(openStreams[0]!.signal.aborted).toBe(true);
+    expect(jobs[0]).toMatchObject({
+      status: "error",
+      error: "Cancelled locally; remote cancellation was not confirmed.",
+    });
+    openStreams[0]!.resolve();
+    await settled;
+  });
+
+  it("reports an unconfirmed remote cancellation when the stream has no queue ID yet", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+
+    expect(jobs[0]).toMatchObject({ streamStarted: true, id: "" });
+    await expect(store.cancel(jobs[0]!.clientId)).rejects.toThrow(
+      "Remote cancellation was not confirmed before the queue ID arrived.",
+    );
+
+    const { apiFetchTo } = await import("../lib/api/client");
+    expect(vi.mocked(apiFetchTo)).not.toHaveBeenCalled();
+    expect(openStreams[0]!.signal.aborted).toBe(true);
+    expect(jobs[0]).toMatchObject({
+      status: "error",
+      error: "Cancelled locally; remote cancellation was not confirmed.",
+    });
+
+    openStreams[0]!.resolve();
+    await settled;
+  });
+
+  it("preserves a terminal server failure that races the cancellation request", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+    openStreams[0]!.onEvent(
+      "progress",
+      JSON.stringify({ type: "queued", position: 1, id: "job-failed-race" }),
+    );
+    const { apiFetchTo } = await import("../lib/api/client");
+    vi.mocked(apiFetchTo).mockImplementationOnce(async () => {
+      openStreams[0]!.onEvent(
+        "error",
+        JSON.stringify({ message: "GPU ran out of memory while loading the model" }),
+      );
+      return new Response(null, { status: 204 });
+    });
+
+    await store.cancel(jobs[0]!.clientId);
+    openStreams[0]!.resolve();
+    await settled;
+
+    expect(jobs[0]).toMatchObject({
+      status: "error",
+      error: "GPU ran out of memory while loading the model",
+    });
+    expect(jobs[0]!.error).not.toBe("Cancelled");
+  });
+
+  it("fails a malformed generation frame instead of leaving the job pending", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+
+    openStreams[0]!.onEvent("progress", "{not-json");
+    openStreams[0]!.resolve();
+    await settled;
+
+    expect(jobs[0]).toMatchObject({
+      status: "error",
+      error: "The host returned an invalid generation update.",
+    });
+  });
+
+  it("does not retain a malformed complete result when payload decoding fails", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+
+    openStreams[0]!.onEvent(
+      "complete",
+      JSON.stringify({
+        image: "%%%not-base64%%%",
+        format: "png",
+        width: 1024,
+        height: 1024,
+        seed_used: 123,
+        generation_time_ms: 100,
+        model: req.model,
+      }),
+    );
+    openStreams[0]!.resolve();
+    await settled;
+
+    expect(jobs[0]).toMatchObject({ status: "error", result: null });
+    expect(store.lastSeedUsed).toBeNull();
+  });
+
+  it("fails a clean stream close that arrives without a terminal event", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+
+    openStreams[0]!.resolve();
+    await settled;
+
+    expect(jobs[0]).toMatchObject({
+      status: "error",
+      error: "The generation stream closed before completion.",
+      interrupted: true,
+    });
+    const { notifyGenerationFailed } = await import("../lib/notify");
+    expect(vi.mocked(notifyGenerationFailed)).not.toHaveBeenCalled();
+  });
+
+  it("does not classify an HTTP rejection as a resumable transport interruption", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req }, 1);
+    await flushPromises();
+    openStreams[0]!.onClose?.(new Error("SSE request failed with HTTP 401"));
+    openStreams[0]!.resolve();
+    await settled;
+
+    expect(jobs[0]).toMatchObject({
+      status: "error",
+      error: "SSE request failed with HTTP 401",
+      interrupted: false,
+    });
+  });
+
+  it("prune drops the oldest finished jobs and keeps live ones", () => {
+    const store = useGenerationStore();
+    store.submitBatch({ ...req }, 1);
+    store.submitBatch({ ...req }, 1);
+    store.submitBatch({ ...req }, 1);
+    store.jobs[0]!.status = "complete";
+    store.jobs[1]!.status = "error";
+    store.prune(1);
+    expect(store.jobs).toHaveLength(2);
+    expect(store.jobs.some((j) => j.status === "queued")).toBe(true);
+  });
+
+  it("prune preserves a just-completed older job selected as the latest result", () => {
+    const store = useGenerationStore();
+    const jobs = Array.from({ length: 5 }, (_, index) =>
+      store.startJob({ ...req, prompt: `prompt ${index}` }),
+    );
+    for (const job of jobs) job.status = "complete";
+
+    store.prune(4, jobs[0]!.clientId);
+
+    expect(store.jobs).toHaveLength(4);
+    expect(store.jobs).toContain(jobs[0]);
+    expect(store.jobs).not.toContain(jobs[1]);
+  });
+
+  it("prunes only terminal jobs whose consumer callbacks have run", () => {
+    const store = useGenerationStore();
+    const jobs = Array.from({ length: 3 }, (_, index) =>
+      store.startJob({ ...req, prompt: `prompt ${index}` }),
+    );
+    for (const job of jobs) job.status = "complete";
+
+    store.prune(1, jobs[0]!.clientId, new Set([jobs[0]!.clientId]));
+    expect(store.jobs).toEqual(jobs);
+
+    store.prune(1, jobs[1]!.clientId, new Set([jobs[0]!.clientId, jobs[1]!.clientId]));
+    expect(store.jobs).toEqual([jobs[1], jobs[2]]);
+  });
+
+  it("defers automatic pruning until consumers see a slow older completion", async () => {
+    const store = useGenerationStore();
+    const { jobs, settled } = store.submitBatch({ ...req, prompt: "slow oldest" }, 1);
+    await flushPromises();
+    for (let index = 0; index < 12; index += 1) {
+      const newer = store.startJob({ ...req, prompt: `newer ${index}` });
+      newer.status = "complete";
+    }
+    openStreams[0]!.onEvent(
+      "complete",
+      JSON.stringify({
+        image: "aGVsbG8=",
+        format: "png",
+        width: 1024,
+        height: 1024,
+        seed_used: 99,
+        generation_time_ms: 100,
+        model: req.model,
+      }),
+    );
+    openStreams[0]!.resolve();
+
+    const returned = await settled;
+    expect(returned[0]).toBe(jobs[0]);
+    expect(store.jobs).toContain(jobs[0]);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    expect(store.jobs).toContain(jobs[0]);
+    expect(store.jobs).toHaveLength(12);
+  });
+
+  it("does not auto-prune a terminal job from another batch whose consumer is pending", async () => {
+    const store = useGenerationStore();
+    const pendingBatch = store.submitBatch({ ...req, prompt: "pending consumer" }, 1);
+    await flushPromises();
+    const finishingBatch = store.submitBatch({ ...req, prompt: "finishing consumer" }, 1);
+    await flushPromises();
+
+    let pendingConsumerObserved = false;
+    void pendingBatch.settled.then(() => {
+      pendingConsumerObserved = true;
+    });
+
+    // The first job has a terminal result, but its held-open transport keeps
+    // that batch's settled consumer pending while the other batch completes.
+    openStreams[0]!.onEvent(
+      "complete",
+      JSON.stringify({
+        image: "aGVsbG8=",
+        format: "png",
+        width: 1024,
+        height: 1024,
+        seed_used: 201,
+        generation_time_ms: 100,
+        model: req.model,
+      }),
+    );
+    openStreams[1]!.onEvent(
+      "complete",
+      JSON.stringify({
+        image: "aGVsbG8=",
+        format: "png",
+        width: 1024,
+        height: 1024,
+        seed_used: 202,
+        generation_time_ms: 100,
+        model: req.model,
+      }),
+    );
+    openStreams[1]!.resolve();
+
+    // Force the finishing batch's automatic housekeeping over the retention
+    // threshold. The older terminal job is first in store order, so it would
+    // be the first casualty without the cross-batch consumer guard.
+    for (let index = 0; index < 12; index += 1) {
+      const filler = store.startJob({ ...req, prompt: `finished filler ${index}` });
+      filler.status = "complete";
+    }
+
+    await finishingBatch.settled;
+    await new Promise((resolve) => setTimeout(resolve, 1));
+
+    expect(pendingConsumerObserved).toBe(false);
+    expect(store.pendingConsumerBatchIds).toEqual([pendingBatch.jobs[0]!.batchId]);
+    expect(store.jobs).toContain(pendingBatch.jobs[0]);
+    expect(store.jobs).toHaveLength(13);
+
+    openStreams[0]!.resolve();
+    await pendingBatch.settled;
+    await flushPromises();
+    expect(pendingConsumerObserved).toBe(true);
+  });
+});

@@ -1,0 +1,361 @@
+<script setup lang="ts">
+/*
+ * iPhone sequence bench (mockup 3b). Full-width clip cards with a 44pt seam
+ * pill between consecutive cards; tapping a seam opens MobileSeamSheet.
+ *
+ * The clip list lives in the shared @studio sequence draft — this component
+ * owns NO clip state. The old composer kept a private reactive form behind
+ * the Create `v-if`, so every tab switch silently erased every clip prompt,
+ * and its private width/steps/guidance/seed copies drifted from the form the
+ * user could actually see. Shared params stay in MobileApp's generate form
+ * and are read at submit time via `buildChainRequest`; `fps` arrives as a
+ * prop only so the duration summary can be honest.
+ */
+import { computed, ref } from "vue";
+import SeamPill from "@ui/components/SeamPill.vue";
+import {
+  defaultClipFrames,
+  formatFrameDuration,
+  friendlySequenceError,
+  sequenceDuration,
+  sequenceFrameOptions,
+  sequenceMotionTailFrames,
+  sequenceValidation,
+  type SequenceStage,
+  type SequenceTransition,
+} from "@studio/lib/sequence";
+import { useSequenceDraftStore } from "@studio/stores/sequenceDraft";
+import type { ChainLimits } from "@studio/lib/api/chainTypes";
+import type { ModelEntry } from "../lib/api/types";
+import MobileSeamSheet from "./MobileSeamSheet.vue";
+
+const props = withDefaults(
+  defineProps<{
+    selectedModel: ModelEntry | null;
+    chainLimits: ChainLimits | null;
+    /** The generate form's frame rate — shown, never stored here. */
+    fps: number;
+    submitting?: boolean;
+    /** A create/amend failure from the host, raw. */
+    error?: string;
+    /** A durable job is already starting on this host. */
+    busy?: boolean;
+    /** Collapsed caption for the shared-parameter disclosure. */
+    settingsSummary?: string;
+  }>(),
+  { submitting: false, error: "", busy: false, settingsSummary: "" },
+);
+
+const emit = defineEmits<{ submit: [] }>();
+
+const draft = useSequenceDraftStore();
+
+const motionTail = computed(() => sequenceMotionTailFrames(props.selectedModel));
+const maxStages = computed(() => props.chainLimits?.max_stages ?? 16);
+const fadeFramesMax = computed(() => props.chainLimits?.fade_frames_max ?? 32);
+const newClipFrames = computed(() =>
+  defaultClipFrames(props.selectedModel, props.chainLimits, motionTail.value),
+);
+const locked = computed(() => props.submitting || props.busy);
+
+/** Durations are the 8n+1 grid up to the cap, strictly above the motion tail;
+ *  an off-grid loaded value stays visible rather than silently re-snapping. */
+function frameOptionsFor(frames: number): number[] {
+  const options = sequenceFrameOptions(
+    props.chainLimits?.frames_per_clip_cap ?? 97,
+    motionTail.value,
+  );
+  if (!options.includes(frames)) options.push(frames);
+  return options.sort((a, b) => a - b);
+}
+
+const stages = computed<SequenceStage[]>(() =>
+  draft.clips.map((clip) => ({
+    prompt: clip.prompt,
+    frames: clip.frames,
+    transition: clip.transition,
+    fade_frames: clip.fadeFrames,
+  })),
+);
+const duration = computed(() => sequenceDuration(stages.value, props.fps, motionTail.value));
+const validation = computed(() =>
+  sequenceValidation(stages.value, {
+    maxStages: maxStages.value,
+    maxTotalFrames: props.chainLimits?.max_total_frames ?? Number.MAX_SAFE_INTEGER,
+    motionTailFrames: motionTail.value,
+  }),
+);
+/** Desktop parity: a model the server says can't chain names its reason
+ *  inline instead of being filtered out of the picker without explanation. */
+const unsupportedReason = computed(() =>
+  props.chainLimits && props.chainLimits.supports_sequence === false
+    ? (props.chainLimits.sequence_unsupported_reason ?? "This model can't render a clip sequence.")
+    : null,
+);
+const blockingReason = computed(() => unsupportedReason.value ?? validation.value[0] ?? null);
+const submitError = computed(() => (props.error ? friendlySequenceError(props.error) : ""));
+
+const clipLabel = (index: number) => (index === 0 ? "opening" : `clip ${index + 1}`);
+
+// ── Seam sheet ───────────────────────────────────────────────────────────────
+const openSeamId = ref<string | null>(null);
+const seamIndex = computed(() => draft.clips.findIndex((clip) => clip.id === openSeamId.value));
+const seamClip = computed(() => draft.clips[seamIndex.value] ?? null);
+
+function toggleSeam(id: string): void {
+  openSeamId.value = openSeamId.value === id ? null : id;
+}
+
+function setSeamTransition(transition: SequenceTransition): void {
+  if (openSeamId.value) draft.setTransition(openSeamId.value, transition);
+}
+
+function setSeamFade(frames: number): void {
+  const clip = seamClip.value;
+  if (clip) draft.setTransition(clip.id, clip.transition, frames);
+}
+
+function addClip(): void {
+  if (draft.clips.length >= maxStages.value) return;
+  draft.addClip(newClipFrames.value);
+}
+
+function removeClip(id: string): void {
+  if (openSeamId.value === id) openSeamId.value = null;
+  draft.removeClip(id);
+}
+
+function submit(): void {
+  if (locked.value || blockingReason.value) return;
+  emit("submit");
+}
+</script>
+
+<template>
+  <section class="mobile-sequence" data-test="mobile-sequence-composer">
+    <div class="mobile-sequence-clips">
+      <template v-for="(clip, index) in draft.clips" :key="clip.id">
+        <div v-if="index > 0" class="mobile-sequence-seam">
+          <span class="mobile-sequence-seam-line" aria-hidden="true" />
+          <SeamPill
+            large
+            :transition="clip.transition"
+            :motion-tail="motionTail"
+            :fade-frames="clip.fadeFrames"
+            :active="openSeamId === clip.id"
+            :disabled="locked"
+            @click="toggleSeam(clip.id)"
+          />
+          <span class="mobile-sequence-seam-line" aria-hidden="true" />
+        </div>
+        <article class="mobile-sequence-clip" data-test="mobile-sequence-clip">
+          <div class="mobile-sequence-clip-head">
+            <strong>{{ index === 0 ? "Opening clip" : `Clip ${index + 1}` }}</strong>
+            <button
+              v-if="draft.clips.length > 2"
+              type="button"
+              data-test="mobile-sequence-remove"
+              :aria-label="`Remove clip ${index + 1}`"
+              :disabled="locked"
+              @click="removeClip(clip.id)"
+            >
+              Remove
+            </button>
+          </div>
+          <textarea
+            v-model="clip.prompt"
+            class="control mobile-sequence-prompt"
+            :aria-label="index === 0 ? 'Opening clip prompt' : `Clip ${index + 1} prompt`"
+            :placeholder="index === 0 ? 'How does the sequence begin?' : 'What happens next?'"
+            :disabled="locked"
+          />
+          <details class="mobile-native-disclosure">
+            <summary>
+              <span>Clip tools</span>
+              <small>{{ formatFrameDuration(clip.frames, fps) }}</small>
+            </summary>
+            <label class="field">
+              <span>Duration</span>
+              <select
+                v-model.number="clip.frames"
+                class="control"
+                data-test="mobile-sequence-frames"
+                :disabled="locked"
+              >
+                <option
+                  v-for="frames in frameOptionsFor(clip.frames)"
+                  :key="frames"
+                  :value="frames"
+                >
+                  {{ formatFrameDuration(frames, fps) }}
+                </option>
+              </select>
+            </label>
+          </details>
+        </article>
+      </template>
+    </div>
+
+    <button
+      class="secondary-button mobile-sequence-add"
+      type="button"
+      data-test="mobile-sequence-add"
+      :disabled="locked || draft.clips.length >= maxStages"
+      @click="addClip"
+    >
+      + Add clip
+    </button>
+
+    <p class="mobile-sequence-duration" data-test="mobile-sequence-duration">
+      {{ formatFrameDuration(duration.frames, fps) }} @ {{ fps }}fps
+    </p>
+
+    <!-- Shared generation params are OWNED by the host form (one source of
+         truth for both outputs); the composer only lends them a place to sit
+         so the clips stay at the top of the phone's scroll. -->
+    <details
+      v-if="$slots.settings"
+      class="mobile-native-disclosure"
+      data-test="mobile-sequence-settings"
+    >
+      <summary>
+        <span>Sequence settings</span>
+        <small>{{ settingsSummary }}</small>
+      </summary>
+      <slot name="settings" />
+    </details>
+
+    <label
+      v-if="chainLimits?.supports_audio"
+      class="mobile-sequence-check"
+      data-test="mobile-sequence-audio"
+    >
+      <input v-model="draft.enableAudio" type="checkbox" :disabled="locked" />
+      Generate audio
+    </label>
+
+    <p
+      v-if="blockingReason"
+      class="mobile-sequence-error"
+      role="alert"
+      data-test="mobile-sequence-error"
+    >
+      {{ blockingReason }}
+    </p>
+    <p
+      v-if="submitError"
+      class="mobile-sequence-error"
+      role="alert"
+      data-test="mobile-sequence-submit-error"
+    >
+      {{ submitError }}
+    </p>
+
+    <button
+      class="primary-button mobile-sequence-generate"
+      type="button"
+      data-test="mobile-generate-sequence"
+      :disabled="locked || !!blockingReason"
+      @click="submit"
+    >
+      {{ submitting ? "Starting…" : "Generate sequence" }}
+    </button>
+
+    <MobileSeamSheet
+      :open="!!seamClip"
+      :transition="seamClip?.transition ?? 'smooth'"
+      :fade-frames="seamClip?.fadeFrames ?? 8"
+      :motion-tail="motionTail"
+      :fps="fps"
+      :fade-frames-max="fadeFramesMax"
+      :from-label="clipLabel(Math.max(0, seamIndex - 1))"
+      :to-label="clipLabel(Math.max(0, seamIndex))"
+      @update:transition="setSeamTransition"
+      @update:fade-frames="setSeamFade"
+      @close="openSeamId = null"
+    />
+  </section>
+</template>
+
+<style scoped>
+.mobile-sequence {
+  display: grid;
+  gap: 14px;
+}
+
+.mobile-sequence-clip {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--edge);
+  border-radius: 16px;
+  background: var(--bench);
+}
+
+.mobile-sequence-clips {
+  display: grid;
+  gap: 0;
+}
+
+.mobile-sequence-clip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mobile-sequence-clip-head button {
+  min-height: 44px;
+  color: var(--stop);
+}
+
+.mobile-sequence-prompt {
+  min-height: 92px;
+  resize: vertical;
+  font-size: 16px;
+}
+
+/* The seam owns the vertical run between two cards: short connector lines
+   above and below keep the pill reading as a joint, not a floating chip. */
+.mobile-sequence-seam {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  padding: 2px 0;
+}
+
+.mobile-sequence-seam-line {
+  width: 1px;
+  height: 10px;
+  background: var(--edge);
+}
+
+.mobile-sequence-add {
+  width: 100%;
+  min-height: 46px;
+}
+
+.mobile-sequence-generate {
+  min-height: 46px;
+}
+
+.mobile-sequence-duration {
+  margin: 0;
+  color: var(--ink-3);
+  font-family: var(--font-utility);
+  font-size: var(--text-data);
+}
+
+.mobile-sequence-check {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 10px;
+}
+
+.mobile-sequence-error {
+  margin: 0;
+  color: var(--stop);
+  font-size: 14px;
+}
+</style>

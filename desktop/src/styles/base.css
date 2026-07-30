@@ -1,0 +1,175 @@
+@import "./tokens.css";
+@import "../../../ui/fonts/fonts.css";
+@import "../../../ui/kit.css";
+
+html,
+body,
+#app {
+  height: 100%;
+  overflow: hidden;
+}
+
+:root:not([data-platform="linux"]),
+:root:not([data-platform="linux"]) body,
+:root:not([data-platform="linux"]) #app {
+  overscroll-behavior: none;
+}
+
+/* Native-app feel: no WebKit elastic rubber-banding anywhere. The shell rule
+ * above covers the document containers; every inner scroll region (library
+ * grid, host detail, drawers, settings) must also stop dead at its limits.
+ * WebKitGTK only recently enabled this property and can trap wheel input in
+ * nested scrollers, while Linux has no elastic rubber-banding to suppress. */
+:root:not([data-platform="linux"]) * {
+  overscroll-behavior: none;
+}
+
+body {
+  background: var(--bath);
+  color: var(--rebate);
+  font-family: var(--font-body);
+  font-size: var(--text-body);
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+/* Text the user composes or reads as content is selectable. */
+input,
+textarea,
+[data-selectable] {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: auto;
+}
+
+/* Decorative rules stay quiet, but native control boundaries must remain
+   visible at 3:1 in every theme (WCAG 1.4.11). Overriding the token preserves
+   explicit hover, focus, and error border utilities. */
+:where(input, textarea, select, button).border-edge {
+  --edge: var(--control-edge);
+}
+
+:focus-visible {
+  outline: 2px solid var(--safelight);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--safelight) 35%, transparent);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--rebate) 14%, transparent);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--rebate) 24%, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* WKWebView may expose Picture in Picture in its native media controls even
+ * when the element opts out. Mold keeps video playback inside its own canvas
+ * and Library viewer, so hide that WebKit-only control as a fallback. */
+video::-webkit-media-controls-picture-in-picture-button {
+  display: none;
+}
+
+/* Utility type roles */
+.edge-code {
+  font-family: var(--font-utility);
+  font-size: var(--text-edge-code);
+  font-stretch: 87.5%;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.data-mono {
+  font-family: var(--font-utility);
+  font-size: var(--text-data);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Shortcut glyphs (⌘↩, ⌘E, ⌘1…) — body-sized so the symbols stay legible. */
+.kbd-hint {
+  font-family: var(--font-utility);
+  font-size: var(--text-body);
+  letter-spacing: 0.04em;
+}
+
+/* The website theme gets a compact two-color brand signature without using
+   gradient text. It is decorative only; the MOLD label stays unchanged. */
+:root[data-theme-family="mold"] .brand-wordmark {
+  color: var(--safelight);
+}
+
+:root[data-theme-family="mold"] .brand-wordmark::after {
+  content: "";
+  display: inline-block;
+  width: 0.28em;
+  height: 0.28em;
+  margin-left: 0.34em;
+  background: var(--halide);
+  border-radius: 1px;
+  vertical-align: 0.18em;
+}
+
+/* Loading shimmer for developing thumbnails — a slow safelight sweep over the
+   bench tone, evoking grain forming under the enlarger. The universal
+   reduced-motion block below freezes the sweep to a flat bench fill. */
+.grain-shimmer {
+  background-color: var(--bench);
+  background-image: linear-gradient(
+    100deg,
+    transparent 30%,
+    color-mix(in srgb, var(--safelight) 9%, transparent) 50%,
+    transparent 70%
+  );
+  background-size: 220% 100%;
+  animation: grain-shimmer 1.6s ease-in-out infinite;
+}
+@keyframes grain-shimmer {
+  from {
+    background-position: 220% 0;
+  }
+  to {
+    background-position: -220% 0;
+  }
+}
+
+/* Visually hidden, still read by assistive tech (e.g. connection-dot labels). */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
